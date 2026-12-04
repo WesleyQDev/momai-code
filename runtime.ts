@@ -10,6 +10,7 @@ const { executeCodeProjectConfirm, executeCodeProjectCancel } = require('./route
 const { executeCodeCommandPolicy } = require('./tools/policy.ts')
 const { executeCodeProcess } = require('./tools/process.ts')
 const { executeCodeRollback } = require('./tools/rollback.ts')
+const { executeCodeTurnChanges, executeCodeChanges } = require('./tools/changes.ts')
 
 const stateManager = new CodeStateManager()
 
@@ -38,6 +39,7 @@ async function execute(payloadOrTool: any, maybeArgs?: any, maybeContext?: any):
       toolName,
       args,
       threadId: (maybeContext as any)?.threadId,
+      turnStartedAt: (maybeContext as any)?.turnStartedAt,
       attachments: resolveAttachments(undefined, maybeContext),
       momai: maybeContext
     }
@@ -50,6 +52,10 @@ async function execute(payloadOrTool: any, maybeArgs?: any, maybeContext?: any):
       toolName,
       args,
       threadId: payloadOrTool.threadId || payloadOrTool.payload?.threadId,
+      turnStartedAt:
+        typeof payloadOrTool.turnStartedAt === 'number'
+          ? payloadOrTool.turnStartedAt
+          : payloadOrTool.context?.turnStartedAt,
       attachments: resolveAttachments(payloadOrTool, undefined),
       momai: payloadOrTool.momai || payloadOrTool.context
     }
@@ -103,6 +109,10 @@ async function execute(payloadOrTool: any, maybeArgs?: any, maybeContext?: any):
         return await executeCodeProjectCancel(args, stateManager, context)
       case 'code_rollback':
         return await executeCodeRollback(args, stateManager, context)
+      case 'code_turn_changes':
+        return await executeCodeTurnChanges(args, stateManager, context)
+      case 'code_changes':
+        return await executeCodeChanges(args, stateManager, context)
 
       default:
         return {

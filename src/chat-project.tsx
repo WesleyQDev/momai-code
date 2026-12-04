@@ -1,6 +1,10 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react'
 import { getSDK } from 'momai:sdk'
 import { useI18n } from './hooks/useI18n.ts'
+import { registerRenderer } from './registry-bridge.ts'
+import ChatChangesCard from './chat-changes.tsx'
+
+registerRenderer('momai-code-changes', ChatChangesCard)
 
 interface Project {
   id: string
@@ -11,6 +15,8 @@ interface Project {
 interface ChatProjectProps {
   threadId?: string
   sdk?: any
+  /** Host container position; `input_actions` renders the compact toolbar variant. */
+  containerPosition?: string
 }
 
 /** Enables the momai-code skill for a chat thread (host API when available, HTTP fallback). */
@@ -24,8 +30,14 @@ async function activateCodeSkill(threadId: string): Promise<void> {
   }
 }
 
-export default function ChatProjectSelector({ threadId = 'default' }: ChatProjectProps) {
+export default function ChatProjectSelector({
+  threadId = 'default',
+  containerPosition
+}: ChatProjectProps) {
   const { t } = useI18n()
+  // Inside the composer toolbar only the project fits; the git branch stays in
+  // the full row below the input, shown while the conversation is empty.
+  const compact = containerPosition === 'input_actions'
   const [activeProject, setActiveProject] = useState<Project | null>(null)
   const [gitBranch, setGitBranch] = useState<string | null>(null)
   const [projects, setProjects] = useState<Project[]>([])
@@ -157,13 +169,17 @@ export default function ChatProjectSelector({ threadId = 'default' }: ChatProjec
   return (
     <div
       ref={dropdownRef}
-      className="relative inline-flex items-center gap-1.5 text-xs text-text-muted select-none"
+      className={`relative inline-flex items-center text-xs text-text-muted select-none ${
+        compact ? 'gap-1 min-w-0 max-w-full' : 'gap-1.5'
+      }`}
     >
       {/* Botão Dropdown sem fundo */}
       <button
         type="button"
         onClick={() => setIsOpen((prev) => !prev)}
-        className="flex items-center gap-1.5 bg-transparent hover:bg-input/60 active:bg-input rounded-md px-1.5 py-1 text-xs text-text-muted hover:text-text transition-colors cursor-pointer focus:outline-none border-none"
+        className={`flex items-center gap-1.5 bg-transparent hover:bg-input/60 active:bg-input rounded-md px-1.5 py-1 text-xs text-text-muted hover:text-text transition-colors cursor-pointer focus:outline-none border-none ${
+          compact ? 'min-w-0' : ''
+        }`}
         title={activeProject ? activeProject.name : noProjectLabel}
       >
         {/* Ícone de código/projeto */}
@@ -188,13 +204,17 @@ export default function ChatProjectSelector({ threadId = 'default' }: ChatProjec
           </svg>
         </div>
 
-        <span className="font-medium max-w-[150px] truncate text-text">
+        <span
+          className={`font-medium truncate text-text ${
+            compact ? 'max-w-[96px] min-w-0' : 'max-w-[150px]'
+          }`}
+        >
           {activeProject ? activeProject.name : noProjectLabel}
         </span>
 
         {/* Chevron down */}
         <svg
-          className={`w-3 h-3 text-text-muted/60 transition-transform duration-200 ${isOpen ? 'rotate-180' : ''}`}
+          className={`w-3 h-3 shrink-0 text-text-muted/60 transition-transform duration-200 ${isOpen ? 'rotate-180' : ''}`}
           viewBox="0 0 24 24"
           fill="none"
           stroke="currentColor"
@@ -206,30 +226,32 @@ export default function ChatProjectSelector({ threadId = 'default' }: ChatProjec
         </svg>
       </button>
 
-      {/* Separador / */}
-      <span className="text-text-muted/40 font-light select-none">/</span>
+      {!compact && (
+        <>
+          <span className="text-text-muted/40 font-light select-none">/</span>
 
-      {/* Git branch info */}
-      <div
-        className="flex items-center gap-1 text-xs text-text-muted/80 max-w-[180px] truncate"
-        title={gitBranch ? `Branch: ${gitBranch}` : noGitLabel}
-      >
-        <svg
-          className="w-3.5 h-3.5 text-text-muted/60 shrink-0"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="2"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-        >
-          <line x1="6" y1="3" x2="6" y2="15" />
-          <circle cx="18" cy="6" r="3" />
-          <circle cx="6" cy="18" r="3" />
-          <path d="M18 9a9 9 0 0 1-9 9" />
-        </svg>
-        <span className="truncate">{gitBranch || noGitLabel}</span>
-      </div>
+          <div
+            className="flex items-center gap-1 text-xs text-text-muted/80 max-w-[180px] truncate"
+            title={gitBranch ? `Branch: ${gitBranch}` : noGitLabel}
+          >
+            <svg
+              className="w-3.5 h-3.5 text-text-muted/60 shrink-0"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
+              <line x1="6" y1="3" x2="6" y2="15" />
+              <circle cx="18" cy="6" r="3" />
+              <circle cx="6" cy="18" r="3" />
+              <path d="M18 9a9 9 0 0 1-9 9" />
+            </svg>
+            <span className="truncate">{gitBranch || noGitLabel}</span>
+          </div>
+        </>
+      )}
 
       {/* Dropdown Menu suspenso */}
       {isOpen && (

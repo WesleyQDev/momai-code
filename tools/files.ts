@@ -7,6 +7,7 @@ const { attachmentReadRoots } = require('../core/attachments.ts')
 const { IGNORED_DIRS } = require('../core/ignore.ts')
 const { projectInstructionsField } = require('../core/project-instructions.ts')
 const { recordCheckpoint } = require('../core/checkpoints.ts')
+const { countChangedLines } = require('../core/diff.ts')
 
 function countLinesSync(filePath: string): number {
   try {
@@ -231,42 +232,6 @@ async function executeCodeWrite(
       message: `Arquivo gravado com sucesso (${bytesWritten} bytes).`
     })
   }
-}
-
-/** Line-level diff (LCS) between a chunk's target and replacement. */
-function countChangedLines(before: string, after: string): { added: number; removed: number } {
-  const a = before ? before.split('\n') : []
-  const b = after ? after.split('\n') : []
-  if (a.length * b.length > 250000) {
-    return { added: b.length, removed: a.length }
-  }
-  const rows = a.length
-  const cols = b.length
-  const dp: number[][] = Array.from({ length: rows + 1 }, () => new Array<number>(cols + 1).fill(0))
-  for (let i = rows - 1; i >= 0; i--) {
-    for (let j = cols - 1; j >= 0; j--) {
-      dp[i][j] = a[i] === b[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1])
-    }
-  }
-  let i = 0
-  let j = 0
-  let added = 0
-  let removed = 0
-  while (i < rows && j < cols) {
-    if (a[i] === b[j]) {
-      i++
-      j++
-    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
-      removed++
-      i++
-    } else {
-      added++
-      j++
-    }
-  }
-  removed += rows - i
-  added += cols - j
-  return { added, removed }
 }
 
 async function executeCodeEdit(

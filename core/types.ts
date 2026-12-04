@@ -88,6 +88,8 @@ export interface ToolContext {
   toolName: string
   args: Record<string, any>
   threadId?: string
+  /** Epoch ms when the current chat turn started (turn-end hooks only). */
+  turnStartedAt?: number
   /** Attachments of the current message, exposed as read-only source paths. */
   attachments?: TurnAttachment[]
   momai?: {

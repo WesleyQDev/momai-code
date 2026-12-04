@@ -1,6 +1,10 @@
 import React, { useState, useEffect, useCallback } from 'react'
 import { getSDK } from 'momai:sdk'
 import { useI18n } from './hooks/useI18n.ts'
+import { registerRenderer } from './registry-bridge.ts'
+import ChatChangesCard from './chat-changes.tsx'
+
+registerRenderer('momai-code-changes', ChatChangesCard)
 
 const EXTENSION_ID = 'momai-code'
 

@@ -24,6 +24,32 @@ describe('chat project selector i18n coverage', () => {
     }
   })
 
+  it('declares the turn change card strings in all 6 locales', () => {
+    const keys = [
+      'changes.fileChanged',
+      'changes.filesChanged',
+      'changes.review',
+      'changes.hide',
+      'changes.loading',
+      'changes.unavailable',
+      'changes.tooLarge',
+      'changes.noDiff',
+      'changes.truncated',
+      'changes.moreFiles',
+      'changes.created',
+      'changes.modified',
+      'changes.deleted'
+    ]
+    for (const locale of supportedLocales) {
+      const dict = STRINGS[locale]
+      for (const key of keys) {
+        expect(dict[key], `${key} in ${locale}`).toBeTruthy()
+      }
+      expect(dict['changes.filesChanged']).toContain('{count}')
+      expect(dict['changes.moreFiles']).toContain('{count}')
+    }
+  })
+
   it('translates "projects.noProject" correctly across languages', () => {
     expect(STRINGS['pt-BR']['projects.noProject']).toBe('Sem Projeto')
     expect(STRINGS['en-US']['projects.noProject']).toBe('No Project')

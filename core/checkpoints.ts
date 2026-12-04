@@ -122,6 +122,12 @@ function getCheckpoints(threadId?: string): FileCheckpoint[] {
   return checkpoints.filter((c) => c.threadId === threadId)
 }
 
+function getCheckpointById(id: string): FileCheckpoint | null {
+  loadFromDisk()
+  if (!id) return null
+  return checkpoints.find((checkpoint) => checkpoint.id === id) || null
+}
+
 function clearCheckpoints(threadId?: string): void {
   loadFromDisk()
   if (!threadId) {
@@ -196,6 +202,7 @@ function rollbackCheckpoints(
 module.exports = {
   recordCheckpoint,
   getCheckpoints,
+  getCheckpointById,
   clearCheckpoints,
   rollbackCheckpoints
 }
