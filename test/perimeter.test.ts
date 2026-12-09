@@ -7,6 +7,7 @@ const require = createRequire(import.meta.url)
 const {
   getHomeRoot,
   resolveTargetRoot,
+  resolveCommandRoot,
   validatePerimeter,
   isInsideOrEqual
 } = require('../core/perimeter.ts')
@@ -34,6 +35,23 @@ describe('Perimeter Guard', () => {
     const root = resolveTargetRoot(state, undefined, 'thread_abc')
     expect(root.name).toBe('MomAI')
     expect(root.id).toBe('proj_1')
+  })
+
+  it('resolves the command root from the same call arguments the executor uses', () => {
+    const state = createDefaultState()
+    state.projects.push({
+      id: 'proj_1',
+      name: 'MomAI',
+      path: os.homedir(),
+      addedBy: 'page',
+      createdAt: new Date().toISOString()
+    })
+    state.activeProjects['thread_abc'] = 'proj_1'
+
+    // Without a project argument both fall back to the conversation's folder.
+    expect(resolveCommandRoot(state, {}, 'thread_abc').id).toBe('proj_1')
+    // An explicit project wins over the active one for both sides.
+    expect(resolveCommandRoot(state, { project: 'Home' }, 'thread_abc').isHome).toBe(true)
   })
 
   it('rejects path traversal attempting to escape perimeter', () => {

@@ -1,6 +1,6 @@
 import type { ToolContext, CodeStateManager } from '../core/types.ts'
 const { evaluateCommandPolicy } = require('../core/rules-engine.ts')
-const { resolveTargetRoot } = require('../core/perimeter.ts')
+const { resolveCommandRoot } = require('../core/perimeter.ts')
 
 /**
  * Internal policy hook (`permission.policyTool` on `code_bash`): the host calls
@@ -33,7 +33,9 @@ async function executeCodeCommandPolicy(
   }
 
   const state = await stateManager.load()
-  const baseRoot = resolveTargetRoot(state, undefined, context?.threadId)
+  // Resolve the destination from the same call arguments the executor uses,
+  // so the command is judged against the folder it will actually run in.
+  const baseRoot = resolveCommandRoot(state, callArgs, context?.threadId)
   const result = evaluateCommandPolicy(command, state, { cwd: baseRoot.path })
 
   if (result.policy === 'allow') {

@@ -94,6 +94,24 @@ function resolveTargetRoot(
 }
 
 /**
+ * Resolves the folder a terminal call will run in from the call arguments.
+ *
+ * The permission policy and the executor both go through this helper, so the
+ * folder evaluated for the approval is always the folder the command runs in:
+ * an explicit `project` argument wins; without it, the conversation's active
+ * project (or Home) is used.
+ */
+function resolveCommandRoot(
+  state: MomAiCodeStorageState,
+  args: Record<string, any> | undefined,
+  threadId?: string
+): ResolvedRoot {
+  const projectArg =
+    typeof args?.project === 'string' && args.project.trim().length > 0 ? args.project : undefined
+  return resolveTargetRoot(state, projectArg, threadId)
+}
+
+/**
  * Checks if targetPath is strictly inside or equal to parentPath.
  */
 function isInsideOrEqual(targetPath: string, parentPath: string): boolean {
@@ -225,6 +243,7 @@ module.exports = {
   getHomeRoot,
   getAllAllowedRoots,
   resolveTargetRoot,
+  resolveCommandRoot,
   isInsideOrEqual,
   resolveCanonicalPath,
   validatePerimeter

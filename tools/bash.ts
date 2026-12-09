@@ -1,5 +1,5 @@
 import type { ToolContext, CodeStateManager } from '../core/types.ts'
-const { resolveTargetRoot } = require('../core/perimeter.ts')
+const { resolveCommandRoot } = require('../core/perimeter.ts')
 const { runProcess, buildRunEnv } = require('../core/process-runner.ts')
 const { startBackgroundProcess } = require('../core/processes.ts')
 
@@ -27,13 +27,12 @@ async function executeCodeBash(
     }
   }
 
-  const projectArg = typeof args.project === 'string' ? args.project : undefined
   const timeoutMs = typeof args.timeoutMs === 'number' ? args.timeoutMs : undefined
   const background = args.background === true
   const threadId = context?.threadId
 
   const state = await stateManager.load()
-  const baseRoot = resolveTargetRoot(state, projectArg, threadId)
+  const baseRoot = resolveCommandRoot(state, args, threadId)
 
   // Update lastUsedAt if running inside a defined project (throttle save to once every 5 minutes)
   if (!baseRoot.isHome) {
