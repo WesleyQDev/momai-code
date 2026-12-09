@@ -9,6 +9,19 @@ const runtime = require('../runtime.ts')
 const { createDefaultState } = require('../core/storage.ts')
 
 const CWD = path.join(os.tmpdir(), 'momai-code-tests', 'projeto')
+const OTHER_CWD = path.join(os.tmpdir(), 'momai-code-tests', 'outro')
+
+function stateWithTwoProjects() {
+  const state = stateWithHomeProject()
+  state.projects.push({
+    id: 'proj_2',
+    name: 'Outro',
+    path: OTHER_CWD,
+    addedBy: 'chat',
+    createdAt: new Date().toISOString()
+  })
+  return state
+}
 
 function stateManagerWith(state: any) {
   return {
@@ -66,6 +79,45 @@ describe('code_command_policy hook', () => {
     expect(decision.policy).toBe('ask')
     expect(decision.ruleId).toBe('proj_1:delete:remove-item')
     expect(decision.reason).toContain('teste.txt.txt')
+  })
+
+  it('judges an explicit project, not the active project of the conversation', async () => {
+    const state = stateWithTwoProjects()
+    state.activeProjects['thread-1'] = 'proj_1'
+
+    const result = await executeCodeCommandPolicy(
+      { tool: 'code_bash', args: { command: 'rm teste.txt', project: 'Outro' } },
+      stateManagerWith(state),
+      { threadId: 'thread-1', toolName: 'code_command_policy', args: {} }
+    )
+
+    const decision = readInstruction(result)
+    expect(decision.policy).toBe('ask')
+    // "allow always" must be scoped to the folder that actually runs.
+    expect(decision.ruleId).toBe('proj_2:delete:rm')
+  })
+
+  it('uses the explicit project folder to judge whole-tree deletes', async () => {
+    const state = stateWithTwoProjects()
+    state.activeProjects['thread-1'] = 'proj_1'
+
+    const explicit = await executeCodeCommandPolicy(
+      { tool: 'code_bash', args: { command: `rm -rf "${OTHER_CWD}"`, project: 'Outro' } },
+      stateManagerWith(state),
+      { threadId: 'thread-1', toolName: 'code_command_policy', args: {} }
+    )
+    // Wiping the folder the command runs in is a hard refusal.
+    expect(readInstruction(explicit).policy).toBe('deny')
+
+    const withoutProject = await executeCodeCommandPolicy(
+      { tool: 'code_bash', args: { command: `rm -rf "${OTHER_CWD}"` } },
+      stateManagerWith(state),
+      { threadId: 'thread-1', toolName: 'code_command_policy', args: {} }
+    )
+    // The active project is "Loja", so the same path is a plain deletion ask.
+    const plain = readInstruction(withoutProject)
+    expect(plain.policy).toBe('ask')
+    expect(plain.ruleId).toBe('proj_1:delete:rm')
   })
 
   it('scopes the baseline to Home when the thread has no active project', async () => {
