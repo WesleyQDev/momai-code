@@ -1,5 +1,10 @@
 node_modules/
 dist/
+coverage/
+.vitest/
 *.log
 *.zip
+*.tsbuildinfo
 .env
+.env.*
+!.env.example

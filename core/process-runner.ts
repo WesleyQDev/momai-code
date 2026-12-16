@@ -1,7 +1,13 @@
 const { spawn } = require('node:child_process')
+const os = require('node:os')
 import type { MomAiCodeSettings } from './types.ts'
 const { resolveWindowsPowerShell, buildShellInvocation } = require('./shell.ts')
-const { killTree: killProcessTreeShared } = require('./process-tree.cjs')
+const {
+  killTree: killProcessTreeShared,
+  killTreeAsync: killProcessTreeSharedAsync,
+  isAlive,
+  identityTolerance
+} = require('./process-tree.cjs')
 
 export interface ProcessRunResult {
   exitCode: number
@@ -12,6 +18,8 @@ export interface ProcessRunResult {
   timedOut: boolean
   /** Shell actually used for the command (powershell, cmd or bash). */
   shell: string
+  /** Signal that terminated the process, when it was killed by a signal. */
+  signal?: string | null
   /** Set when the command outlived its timeout and was kept running. */
   background?: { id: string; pid: number; file: string }
 }
@@ -52,58 +60,188 @@ function buildRunEnv(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return env
 }
 
+function isUtf8Continuation(byte: number): boolean {
+  return (byte & 0xc0) === 0x80
+}
+
+function trimIncompleteTrailingUtf8(buf: Buffer): Buffer {
+  if (buf.length === 0) return buf
+  let index = buf.length - 1
+  while (index >= 0 && isUtf8Continuation(buf[index])) index -= 1
+  if (index < 0) return buf.subarray(0, 0)
+  const lead = buf[index]
+  let expected = 1
+  if ((lead & 0xe0) === 0xc0) expected = 2
+  else if ((lead & 0xf0) === 0xe0) expected = 3
+  else if ((lead & 0xf8) === 0xf0) expected = 4
+  else if (lead < 0x80) expected = 1
+  else return buf.subarray(0, 0)
+  if (index + expected > buf.length) return buf.subarray(0, index)
+  return buf
+}
+
+function sliceValidHead(buf: Buffer, maxBytes: number): Buffer {
+  let end = Math.max(0, Math.min(buf.length, Math.floor(maxBytes)))
+  while (end > 0 && end < buf.length && isUtf8Continuation(buf[end])) end -= 1
+  return trimIncompleteTrailingUtf8(buf.subarray(0, end))
+}
+
+function sliceValidTail(buf: Buffer, maxBytes: number): Buffer {
+  let start = Math.max(0, buf.length - Math.max(0, Math.floor(maxBytes)))
+  while (start < buf.length && isUtf8Continuation(buf[start])) start += 1
+  return buf.subarray(start)
+}
+
+function decodeUtf8Head(buf: Buffer): string {
+  return trimIncompleteTrailingUtf8(buf).toString('utf-8')
+}
+
+function decodeUtf8Tail(buf: Buffer): string {
+  let start = 0
+  while (start < buf.length && isUtf8Continuation(buf[start])) start += 1
+  return buf.subarray(start).toString('utf-8')
+}
+
+function normalizeMaxBytes(value: number, fallback: number): number {
+  if (!Number.isFinite(value) || value <= 0) return fallback
+  return Math.max(1, Math.floor(value))
+}
+
 /**
  * Keeps the beginning and the end of a long output: errors usually land at the
- * tail, while the head carries the command's context.
+ * tail, while the head carries the command's context. Cuts respect UTF-8
+ * character boundaries and the result never splits a multibyte sequence.
  */
 function truncateOutput(output: string, maxBytes: number = MAX_OUTPUT_BYTES): string {
-  const buf = Buffer.from(output, 'utf-8')
-  if (buf.length <= maxBytes) return output
+  const text = typeof output === 'string' ? output : String(output ?? '')
+  const limit = normalizeMaxBytes(maxBytes, MAX_OUTPUT_BYTES)
+  const buf = Buffer.from(text, 'utf-8')
+  if (buf.length <= limit) return text
 
-  const marker = `\n\n[... saída truncada: ${buf.length - maxBytes} bytes omitidos no meio ...]\n\n`
-  const markerBytes = Buffer.byteLength(marker, 'utf-8')
-  const keepBytes = Math.max(0, maxBytes - markerBytes)
-  if (keepBytes === 0) return marker.trim()
+  let keepBytes = limit
+  let marker = ''
+  for (let iteration = 0; iteration < 4; iteration += 1) {
+    const omittedGuess = Math.max(0, buf.length - keepBytes)
+    marker = `\n\n[... saída truncada: ${omittedGuess} bytes omitidos no meio ...]\n\n`
+    const markerBytes = Buffer.byteLength(marker, 'utf-8')
+    keepBytes = Math.max(0, limit - markerBytes)
+  }
+
+  if (keepBytes <= 0) {
+    return sliceValidHead(buf, limit).toString('utf-8')
+  }
 
   const headBytes = Math.floor(keepBytes * 0.6)
   const tailBytes = keepBytes - headBytes
-  const head = buf.subarray(0, headBytes).toString('utf-8')
-  const tail = buf.subarray(buf.length - tailBytes).toString('utf-8')
-  return `${head}${marker}${tail}`
+  const headBuf = sliceValidHead(buf, headBytes)
+  const tailBuf = sliceValidTail(buf, tailBytes)
+  const omitted = Math.max(0, buf.length - headBuf.length - tailBuf.length)
+  marker = `\n\n[... saída truncada: ${omitted} bytes omitidos no meio ...]\n\n`
+  return `${decodeUtf8Head(headBuf)}${marker}${decodeUtf8Tail(tailBuf)}`
 }
 
-/** Kills the process and its tree; returns whether anything was reachable. */
+/**
+ * Bounded in-memory capture: keeps head and tail buffers with a hard byte cap,
+ * so a chatty command can never grow memory without bound while it runs.
+ */
+class BoundedCapture {
+  private readonly maxBytes: number
+  private readonly contentBudget: number
+  private readonly headLimit: number
+  private readonly tailLimit: number
+  private full: Buffer = Buffer.alloc(0)
+  private overflow = false
+  private head: Buffer = Buffer.alloc(0)
+  private tail: Buffer = Buffer.alloc(0)
+  private totalBytes = 0
+
+  constructor(maxBytes: number = MAX_OUTPUT_BYTES) {
+    this.maxBytes = normalizeMaxBytes(maxBytes, MAX_OUTPUT_BYTES)
+    const markerBudget = Math.min(160, Math.max(0, Math.floor(this.maxBytes / 3)))
+    this.contentBudget = Math.max(0, this.maxBytes - markerBudget)
+    this.headLimit = Math.floor(this.contentBudget * 0.6)
+    this.tailLimit = this.contentBudget - this.headLimit
+  }
+
+  push(chunk: Buffer | string): void {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf-8')
+    if (buf.length === 0) return
+    this.totalBytes += buf.length
+    if (!this.overflow) {
+      if (this.full.length + buf.length <= this.maxBytes) {
+        this.full = Buffer.concat([this.full, buf])
+        return
+      }
+      const all = Buffer.concat([this.full, buf])
+      this.full = Buffer.alloc(0)
+      this.overflow = true
+      this.head = Buffer.from(all.subarray(0, this.headLimit))
+      this.tail = Buffer.from(all.subarray(Math.max(0, all.length - this.tailLimit)))
+      return
+    }
+    if (this.tailLimit <= 0) {
+      this.tail = Buffer.alloc(0)
+      return
+    }
+    const combined = Buffer.concat([this.tail, buf])
+    if (combined.length <= this.tailLimit) {
+      this.tail = combined
+    } else {
+      this.tail = Buffer.from(combined.subarray(combined.length - this.tailLimit))
+    }
+  }
+
+  toString(): string {
+    if (!this.overflow) return decodeUtf8Head(this.full)
+    const headBuf = sliceValidHead(this.head, this.head.length)
+    const tailBuf = sliceValidTail(this.tail, this.tail.length)
+    const head = decodeUtf8Head(headBuf)
+    const tail = decodeUtf8Tail(tailBuf)
+    const omitted = Math.max(0, this.totalBytes - headBuf.length - tailBuf.length)
+    if (omitted <= 0) return `${head}${tail}`
+    return `${head}\n\n[... saída truncada: ${omitted} bytes omitidos no meio ...]\n\n${tail}`
+  }
+}
+
+/** Kills the process and its tree; returns whether a confirmed kill happened. */
 function killProcessTree(
   pid: number,
-  remembered?: number[],
-  preloadedPairs?: Array<{ pid: number; ppid: number }>
+  remembered?: any[],
+  preloadedPairs?: Array<{ pid: number; ppid: number }>,
+  options?: Record<string, any>
 ): boolean {
-  return killProcessTreeShared(pid, remembered, preloadedPairs) > 0
+  const result = killProcessTreeShared(pid, remembered, preloadedPairs, options || {})
+  return Boolean(result && result.killed > 0 && result.ok)
 }
 
-const activeForegroundPids = new Set<number>()
+interface ActiveForeground {
+  pid: number
+  identity: { pid: number; createdAt: number; executable?: string; toleranceMs?: number }
+}
+
+const activeForegroundPids = new Map<number, ActiveForeground>()
 
 function killActiveForegroundProcesses(
   preloadedPairs?: Array<{ pid: number; ppid: number }>
 ): number {
   let killed = 0
-  for (const pid of [...activeForegroundPids]) {
+  for (const [pid, active] of [...activeForegroundPids.entries()]) {
     activeForegroundPids.delete(pid)
-    if (killProcessTree(pid, undefined, preloadedPairs)) {
-      killed += 1
-    }
+    const result = killProcessTreeShared(pid, [], preloadedPairs, {
+      rootIdentity: active.identity,
+      graceful: false,
+      force: true
+    })
+    if (result && result.killed > 0) killed += 1
   }
   return killed
 }
 
-function isAlive(pid: number): boolean {
-  if (!Number.isFinite(pid) || pid <= 0) return false
-  try {
-    process.kill(pid, 0)
-    return true
-  } catch {
-    return false
-  }
+function signalToExitCode(signal: string | null | undefined): number {
+  if (!signal) return 0
+  const signals = (os.constants as any)?.signals
+  const number = signals && typeof signals[signal] === 'number' ? signals[signal] : 0
+  return number > 0 ? 128 + number : 1
 }
 
 /**
@@ -131,20 +269,56 @@ async function runProcess(
   const promoteOnTimeout = options?.promoteOnTimeout !== false
 
   const startTime = Date.now()
+  const childIdentity = {
+    pid: 0,
+    createdAt: startTime,
+    executable,
+    toleranceMs: identityTolerance()
+  }
 
   return new Promise<ProcessRunResult>((resolve) => {
     let child: any
     let settled = false
     let promoted = false
+    let timedOut = false
+    let foregroundId: string | null = null
     let timer: NodeJS.Timeout | null = null
+    let drainTimer: NodeJS.Timeout | null = null
+    let killDeadline: NodeJS.Timeout | null = null
+    let exitInfo: { code: number | null; signal: string | null } | null = null
+    let killPromise: Promise<any> | null = null
 
     const runEnv = buildRunEnv(process.env)
+
+    const cleanupTracking = (): void => {
+      if (timer) {
+        clearTimeout(timer)
+        timer = null
+      }
+      if (drainTimer) {
+        clearTimeout(drainTimer)
+        drainTimer = null
+      }
+      if (killDeadline) {
+        clearTimeout(killDeadline)
+        killDeadline = null
+      }
+      if (child?.pid) activeForegroundPids.delete(child.pid)
+      if (foregroundId) {
+        const id = foregroundId
+        foregroundId = null
+        try {
+          require('./processes.ts').unregisterForegroundProcess(id)
+        } catch {
+          /* tracking cleanup is best-effort */
+        }
+      }
+    }
 
     const finish = (result: ProcessRunResult): void => {
       if (settled) return
       settled = true
-      if (child?.pid) activeForegroundPids.delete(child.pid)
-      if (timer) clearTimeout(timer)
+      cleanupTracking()
       resolve(result)
     }
 
@@ -156,7 +330,6 @@ async function runProcess(
         stdio: ['ignore', 'pipe', 'pipe'],
         env: runEnv
       })
-      if (child?.pid) activeForegroundPids.add(child.pid)
     } catch (err: any) {
       resolve({
         exitCode: 1,
@@ -165,85 +338,175 @@ async function runProcess(
         durationMs: Date.now() - startTime,
         cwd,
         timedOut: false,
+        signal: null,
         shell: shellName
       })
       return
     }
 
-    let stdoutData = ''
-    let stderrData = ''
+    if (child?.pid) {
+      childIdentity.pid = child.pid
+      activeForegroundPids.set(child.pid, { pid: child.pid, identity: childIdentity })
+      try {
+        const { registerForegroundProcess } = require('./processes.ts')
+        foregroundId = registerForegroundProcess({
+          pid: child.pid,
+          command,
+          cwd,
+          threadId: options?.threadId,
+          identity: childIdentity
+        })
+      } catch {
+        foregroundId = null
+      }
+    }
+
+    const stdoutCapture = new BoundedCapture(MAX_OUTPUT_BYTES)
+    const stderrCapture = new BoundedCapture(MAX_OUTPUT_BYTES)
 
     if (child.stdout) {
       child.stdout.on('data', (chunk: Buffer) => {
         if (promoted) return
-        stdoutData += chunk.toString('utf-8')
+        stdoutCapture.push(chunk)
       })
+      child.stdout.on('error', () => {})
     }
 
     if (child.stderr) {
       child.stderr.on('data', (chunk: Buffer) => {
         if (promoted) return
-        stderrData += chunk.toString('utf-8')
+        stderrCapture.push(chunk)
       })
+      child.stderr.on('error', () => {})
+    }
+
+    const buildResult = (
+      code: number | null,
+      signal: string | null,
+      wasTimedOut: boolean,
+      extraStderr?: string
+    ): ProcessRunResult => {
+      const stderrText = stderrCapture.toString() + (extraStderr || '')
+      const exitCode =
+        code !== null && code !== undefined
+          ? code
+          : signal
+            ? signalToExitCode(signal)
+            : wasTimedOut
+              ? 1
+              : 1
+      return {
+        exitCode,
+        stdout: stdoutCapture.toString(),
+        stderr: extraStderr ? truncateOutput(stderrText) : stderrText,
+        durationMs: Date.now() - startTime,
+        cwd,
+        timedOut: wasTimedOut,
+        signal: signal || null,
+        shell: shellName
+      }
     }
 
     if (timeoutMs > 0) {
       timer = setTimeout(() => {
-        if (promoted) return
+        if (promoted || settled) return
 
         if (promoteOnTimeout && child.pid && isAlive(child.pid)) {
-          const { adoptRunningProcess } = require('./processes.ts')
-          const adopted = adoptRunningProcess({
-            child,
-            command,
-            cwd,
-            threadId: options?.threadId,
-            collected: stdoutData + stderrData
-          })
+          timedOut = true
+          const collected = stdoutCapture.toString() + stderrCapture.toString()
+          let adopted: any = null
           promoted = true
-          finish({
-            exitCode: 0,
-            stdout: truncateOutput(stdoutData),
-            stderr: truncateOutput(stderrData),
-            durationMs: Date.now() - startTime,
-            cwd,
-            timedOut: true,
-            shell: shellName,
-            background: adopted
-          })
-          return
+          try {
+            const { adoptRunningProcess } = require('./processes.ts')
+            adopted = adoptRunningProcess({
+              child,
+              command,
+              cwd,
+              threadId: options?.threadId,
+              collected,
+              startedAt: startTime,
+              executable
+            })
+          } catch {
+            promoted = false
+            adopted = null
+          }
+          if (adopted) {
+            const stdout = stdoutCapture.toString()
+            const stderr = stderrCapture.toString()
+            finish({
+              exitCode: 0,
+              stdout,
+              stderr,
+              durationMs: Date.now() - startTime,
+              cwd,
+              timedOut: true,
+              signal: null,
+              shell: shellName,
+              background: adopted
+            })
+            return
+          }
         }
 
-        if (child.pid) killProcessTree(child.pid)
+        timedOut = true
+        if (child.pid) {
+          killPromise = killProcessTreeSharedAsync(child.pid, [], undefined, {
+            rootIdentity: childIdentity,
+            graceful: false,
+            force: true
+          }).catch(() => null)
+        }
+        killDeadline = setTimeout(() => {
+          if (settled) return
+          try {
+            child.stdout?.destroy()
+            child.stderr?.destroy()
+          } catch {
+            /* streams already closed */
+          }
+          const code = exitInfo ? exitInfo.code : null
+          const signal = exitInfo ? exitInfo.signal : null
+          finish(buildResult(code, signal, true))
+        }, 1500)
       }, timeoutMs)
     }
 
-    child.on('close', (code: number | null) => {
-      if (promoted) return
-      const durationMs = Date.now() - startTime
-      finish({
-        exitCode: code ?? 0,
-        stdout: truncateOutput(stdoutData),
-        stderr: truncateOutput(stderrData),
-        durationMs,
-        cwd,
-        timedOut: false,
-        shell: shellName
-      })
+    child.on('exit', (code: number | null, signal: string | null) => {
+      exitInfo = { code, signal }
+      if (promoted || settled) return
+      if (drainTimer) return
+      // A grandchild that inherited the pipes can keep them open after this
+      // shell exits; give the pipes a short grace, then close them ourselves.
+      drainTimer = setTimeout(() => {
+        drainTimer = null
+        if (settled || promoted) return
+        try {
+          child.stdout?.destroy()
+          child.stderr?.destroy()
+        } catch {
+          /* streams already closed */
+        }
+        const current = exitInfo || { code, signal }
+        finish(buildResult(current.code, current.signal, timedOut))
+      }, 120)
+    })
+
+    child.on('close', (code: number | null, signal: string | null) => {
+      if (promoted || settled) return
+      const current = exitInfo || { code, signal }
+      finish(buildResult(current.code ?? code, current.signal ?? signal, timedOut))
     })
 
     child.on('error', (err: any) => {
-      if (promoted) return
-      finish({
-        exitCode: 1,
-        stdout: truncateOutput(stdoutData),
-        stderr: truncateOutput(stderrData + `\nErro do processo: ${err?.message || err}`),
-        durationMs: Date.now() - startTime,
-        cwd,
-        timedOut: false,
-        shell: shellName
-      })
+      if (promoted || settled) return
+      finish(
+        buildResult(null, null, timedOut, `\nErro do processo: ${err?.message || err}`)
+      )
     })
+
+    // Avoid an unhandled rejection if the async kill finishes after settlement.
+    if (killPromise) killPromise.catch(() => null)
   })
 }
 
@@ -254,5 +517,6 @@ module.exports = {
   killActiveForegroundProcesses,
   resolveWindowsPowerShell,
   buildRunEnv,
-  runProcess
+  runProcess,
+  signalToExitCode
 }

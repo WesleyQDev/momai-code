@@ -1,4 +1,3 @@
-const { execSync } = require('node:child_process')
 const fs = require('node:fs')
 const path = require('node:path')
 
@@ -15,7 +14,8 @@ function isWindowsAppsPath(executablePath: string): boolean {
 }
 
 function isRealExecutableFile(executablePath: string): boolean {
-  if (!executablePath || isWindowsAppsPath(executablePath)) return false
+  if (typeof executablePath !== 'string' || !executablePath) return false
+  if (isWindowsAppsPath(executablePath)) return false
   try {
     return fs.statSync(executablePath).isFile()
   } catch {
@@ -23,42 +23,76 @@ function isRealExecutableFile(executablePath: string): boolean {
   }
 }
 
+function normalizeSystemRoot(): string {
+  const candidate = process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows'
+  if (typeof candidate === 'string' && path.isAbsolute(candidate)) {
+    return candidate
+  }
+  return 'C:\\Windows'
+}
+
+function isUnderDirectory(candidate: string, directory: string): boolean {
+  if (!candidate || !path.isAbsolute(candidate)) return false
+  if (!directory || !path.isAbsolute(directory)) return false
+  const relative = path.relative(path.resolve(directory), path.resolve(candidate))
+  return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative))
+}
+
+/**
+ * Only binaries under the OS-managed SystemRoot / Program Files directories
+ * are trusted as Windows shells. A planted `pwsh.exe` earlier in PATH or any
+ * Store execution alias is ignored.
+ */
+function isTrustedWindowsShellPath(candidate: string, systemRoot: string, driveRoot: string): boolean {
+  if (!isRealExecutableFile(candidate)) return false
+  const trustedDirectories = [
+    path.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0'),
+    path.join(driveRoot, 'Program Files', 'PowerShell'),
+    path.join(driveRoot, 'Program Files (x86)', 'PowerShell')
+  ]
+  return trustedDirectories.some((directory) => isUnderDirectory(candidate, directory))
+}
+
 function resolveWindowsPowerShell(): string {
   if (cachedWindowsShell) return cachedWindowsShell
 
-  const systemRoot = process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows'
+  const systemRoot = normalizeSystemRoot()
   const driveRoot = path.parse(systemRoot).root || 'C:\\'
 
-  // Genuine PowerShell 7 MSI installs first (never the Store execution alias).
+  // Genuine PowerShell 7 MSI installs first (never the Store execution alias
+  // and never a PATH lookup).
   const pwshCandidates = [
     path.join(driveRoot, 'Program Files', 'PowerShell', '7', 'pwsh.exe'),
     path.join(driveRoot, 'Program Files', 'PowerShell', '7-preview', 'pwsh.exe'),
     path.join(driveRoot, 'Program Files (x86)', 'PowerShell', '7', 'pwsh.exe')
   ]
   for (const candidate of pwshCandidates) {
-    if (isRealExecutableFile(candidate)) {
+    if (isTrustedWindowsShellPath(candidate, systemRoot, driveRoot)) {
       cachedWindowsShell = candidate
       return cachedWindowsShell
     }
   }
 
-  // PATH lookup: `where.exe` also lists Store aliases, so keep only real files.
-  try {
-    const found = execSync('where.exe pwsh.exe', { stdio: 'pipe', encoding: 'utf-8', windowsHide: true })
-    const fromPath = String(found || '')
-      .split(/\r?\n/)
-      .map((line) => line.trim())
-      .find((line) => isRealExecutableFile(line))
-    if (fromPath) {
-      cachedWindowsShell = fromPath
-      return cachedWindowsShell
-    }
-  } catch {}
-
-  // Windows PowerShell 5.1 ships with the OS and is always a plain executable.
+  // Windows PowerShell 5.1 ships with the OS under SystemRoot.
   const powershellPath = path.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
-  cachedWindowsShell = isRealExecutableFile(powershellPath) ? powershellPath : 'powershell.exe'
+  if (isTrustedWindowsShellPath(powershellPath, systemRoot, driveRoot)) {
+    cachedWindowsShell = powershellPath
+    return cachedWindowsShell
+  }
+
+  // Absolute fallback (never a bare PATH lookup); spawn will fail clearly if
+  // the OS install is incomplete.
+  cachedWindowsShell = powershellPath
   return cachedWindowsShell
+}
+
+function resolveWindowsCmd(): string {
+  const systemRoot = normalizeSystemRoot()
+  const candidate = path.join(systemRoot, 'System32', 'cmd.exe')
+  if (isRealExecutableFile(candidate) && isUnderDirectory(candidate, path.join(systemRoot, 'System32'))) {
+    return candidate
+  }
+  return candidate
 }
 
 export interface ShellInvocation {
@@ -74,7 +108,7 @@ function buildShellInvocation(
 ): ShellInvocation {
   if (process.platform === 'win32') {
     if (preference === 'cmd') {
-      return { executable: 'cmd.exe', args: ['/c', command], name: 'cmd' }
+      return { executable: resolveWindowsCmd(), args: ['/c', command], name: 'cmd' }
     }
     return {
       executable: resolveWindowsPowerShell(),
@@ -96,5 +130,6 @@ function buildShellInvocation(
 
 module.exports = {
   resolveWindowsPowerShell,
+  resolveWindowsCmd,
   buildShellInvocation
 }

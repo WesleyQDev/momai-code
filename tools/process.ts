@@ -1,5 +1,10 @@
 import type { ToolContext, CodeStateManager } from '../core/types.ts'
-const { listProcesses, getProcess, stopProcess, readOutput } = require('../core/processes.ts')
+const {
+  listProcesses,
+  getProcess,
+  stopProcessAsync,
+  readOutput
+} = require('../core/processes.ts')
 
 interface ProcessView {
   id: string
@@ -10,6 +15,9 @@ interface ProcessView {
   runningSeconds?: number
   exitCode?: number | null
   outputFile: string
+  orphaned?: boolean
+  shellAlive?: boolean
+  treeAlive?: boolean
 }
 
 function toView(entry: any): ProcessView {
@@ -24,13 +32,30 @@ function toView(entry: any): ProcessView {
       ? undefined
       : Math.max(0, Math.round((Date.now() - entry.startedAt) / 1000)),
     exitCode: entry.exitCode,
-    outputFile: entry.file
+    outputFile: entry.file,
+    ...(entry.orphaned === true ? { orphaned: true } : {}),
+    ...(typeof entry.shellAlive === 'boolean' ? { shellAlive: entry.shellAlive } : {}),
+    ...(typeof entry.treeAlive === 'boolean' ? { treeAlive: entry.treeAlive } : {})
   }
 }
 
 /** Same payload the agent reads and the chat UI renders. */
 function respond(data: Record<string, any>): any {
   return { ...data, instruction: JSON.stringify(data) }
+}
+
+function resolveThreadId(
+  args: Record<string, any>,
+  context?: ToolContext
+): { threadId?: string; error?: string } {
+  const contextThread =
+    typeof context?.threadId === 'string' && context.threadId ? context.threadId : undefined
+  const argThread =
+    typeof args.threadId === 'string' && args.threadId ? args.threadId : undefined
+  if (contextThread && argThread && contextThread !== argThread) {
+    return { error: 'threadId divergente do contexto da conversa.' }
+  }
+  return { threadId: contextThread ?? argThread }
 }
 
 /**
@@ -47,13 +72,15 @@ async function executeCodeProcess(
 ): Promise<any> {
   const action = String(args.action || 'list').trim().toLowerCase()
   const id = String(args.id || args.shellID || '').trim()
+  const scoped = resolveThreadId(args, context)
+  if (scoped.error) return { ok: false, error: scoped.error }
+  const threadId = scoped.threadId
 
   if (action === 'list') {
     const includeEnded = args.includeEnded === true
     // The chat UI posts its thread in the body; agent calls carry it in the
-    // context. Either way the list only shows that conversation's shells.
-    const threadId =
-      typeof args.threadId === 'string' && args.threadId ? args.threadId : context?.threadId
+    // context. Either way the list only shows that conversation's shells, and
+    // the context thread always wins over args.
     const processes = listProcesses({ includeEnded, threadId }).map(toView)
     return respond({
       ok: true,
@@ -69,20 +96,21 @@ async function executeCodeProcess(
 
   if (action === 'output') {
     const limit = typeof args.limitBytes === 'number' ? args.limitBytes : undefined
-    const result = readOutput(id, limit)
+    const result = readOutput(id, limit, { threadId })
     if (!result.ok) return { ok: false, error: result.error }
 
-    const entry = getProcess(id)
+    const entry = getProcess(id, { threadId })
     return respond({
       ok: true,
       id,
       status: entry?.status || 'unknown',
+      ...(entry?.orphaned === true ? { orphaned: true } : {}),
       output: result.output
     })
   }
 
   if (action === 'stop' || action === 'kill') {
-    const result = stopProcess(id)
+    const result = await stopProcessAsync(id, { threadId })
     if (!result.ok) return { ok: false, error: result.error }
     return respond({
       ok: true,

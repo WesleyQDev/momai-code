@@ -23,6 +23,7 @@
     "core/**/*.ts",
     "tools/**/*.ts",
     "routes/**/*.ts",
-    "test/**/*.ts"
+    "test/**/*.ts",
+    "vitest.config.ts"
   ]
 }

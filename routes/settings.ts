@@ -7,65 +7,177 @@ import type {
   ProjectDefinition,
   TerminalRule,
   TerminalRuleAction,
-  CodeStateManager
+  CodeStateManager,
+  MomAiCodeSettings
 } from '../core/types.ts'
-const { getHomeRoot, normalizePath } = require('../core/perimeter.ts')
-const { DEFAULT_PRESET_RULES } = require('../core/storage.ts')
+const { getHomeRoot } = require('../core/perimeter.ts')
+const {
+  DEFAULT_PRESET_RULES,
+  MAX_TERMINAL_RULES,
+  MAX_RULE_PATTERN_LENGTH,
+  MIN_TIMEOUT_MS,
+  MAX_TIMEOUT_MS
+} = require('../core/storage.ts')
+const { resolveWindowsPowerShell } = require('../core/shell.ts')
+const {
+  MAX_PROJECTS,
+  errorMessage,
+  inspectProjectDirectory,
+  pathKey,
+  getHomeInfo,
+  findProjectByPath,
+  validateExplicitProjectName,
+  nextUniqueProjectName,
+  createProjectRecord,
+  persistState,
+  tryAttachProjectInstructions,
+  logTolerant
+} = require('../tools/projects.ts')
 
-async function addProjectToState(
-  rawPath: string,
-  rawName: string | undefined,
-  stateManager: CodeStateManager
-): Promise<{ ok: boolean; message?: string; error?: string; project?: ProjectDefinition }> {
-  const home = getHomeRoot()
-  const state = await stateManager.load()
+const MAX_RULE_ID_LENGTH = 128
+const RULE_GROUPS = ['delete', 'disk', 'git', 'database', 'system', 'publish', 'infra', 'custom']
+const RULE_SOURCES = ['preset', 'learned', 'user']
 
-  const trimmedPath = String(rawPath || '').trim()
-  const trimmedName = String(rawName || '').trim()
+interface AddProjectResult {
+  ok: boolean
+  message?: string
+  error?: string
+  project?: ProjectDefinition
+}
 
-  if (!trimmedPath) return { ok: false, error: 'Caminho do projeto é obrigatório.' }
-  if (!path.isAbsolute(trimmedPath)) return { ok: false, error: 'O caminho do projeto deve ser absoluto.' }
+interface RuleListValidation {
+  ok: boolean
+  rules?: TerminalRule[]
+  error?: string
+}
 
-  const normalized = normalizePath(trimmedPath)
-  if (!fs.existsSync(normalized)) {
-    return { ok: false, error: `O caminho informado não existe no sistema: '${trimmedPath}'.` }
+function addProjectToState(
+  rawPath: unknown,
+  rawName: unknown,
+  state: any
+): AddProjectResult {
+  const inspected = inspectProjectDirectory(rawPath)
+  if (!inspected.ok) {
+    switch (inspected.code) {
+      case 'empty':
+        return { ok: false, error: 'Caminho do projeto é obrigatório.' }
+      case 'relative':
+        return { ok: false, error: 'O caminho do projeto deve ser absoluto.' }
+      case 'missing':
+        return {
+          ok: false,
+          error: `O caminho informado não existe no sistema: '${inspected.input}'.`
+        }
+      case 'not-directory':
+        return {
+          ok: false,
+          error: `O caminho informado não é um diretório: '${inspected.input}'.`
+        }
+      default:
+        return {
+          ok: false,
+          error: `Não foi possível validar o caminho informado: '${inspected.input}'. ${
+            inspected.detail || ''
+          }`.trim()
+        }
+    }
   }
-  const stat = fs.statSync(normalized)
-  if (!stat.isDirectory()) {
-    return { ok: false, error: `O caminho informado não é um diretório: '${trimmedPath}'.` }
-  }
 
-  if (normalized.toLowerCase() === home.path.toLowerCase()) {
+  if (!Array.isArray(state.projects)) state.projects = []
+
+  const homeInfo = getHomeInfo()
+  if (pathKey(inspected.canonical) === pathKey(homeInfo.canonical)) {
     return { ok: false, error: 'A pasta pessoal (Home) já é a base padrão da extensão.' }
   }
 
-  const existing = state.projects.find((p: any) => p.path === normalized)
+  const existing = findProjectByPath(state.projects, inspected.canonical)
   if (existing) {
-    return { ok: true, message: `Projeto '${existing.name}' selecionado com sucesso!`, project: existing }
-  }
-
-  let name = trimmedName || path.basename(normalized) || 'Projeto'
-  if (!trimmedName) {
-    let counter = 1
-    const baseCandidate = name
-    while (state.projects.some((p: any) => p.name.toLowerCase() === name.toLowerCase())) {
-      counter++
-      name = `${baseCandidate} (${counter})`
+    return {
+      ok: true,
+      message: `Projeto '${existing.name}' selecionado com sucesso!`,
+      project: existing
     }
-  } else if (state.projects.some((p: any) => p.name.toLowerCase() === name.toLowerCase())) {
-    return { ok: false, error: `Já existe um projeto cadastrado com o nome '${name}'.` }
   }
 
-  const newProj: ProjectDefinition = {
-    id: `p_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`,
-    name,
-    path: normalized,
-    addedBy: 'page',
-    createdAt: new Date().toISOString()
+  if (state.projects.length >= MAX_PROJECTS) {
+    return {
+      ok: false,
+      error: `Limite de ${MAX_PROJECTS} projetos cadastrados atingido. Remova um projeto antes de adicionar outro.`
+    }
   }
+
+  const explicit = validateExplicitProjectName(rawName)
+  if (explicit.error) return { ok: false, error: explicit.error }
+
+  let name: string
+  if (explicit.provided) {
+    const duplicate = state.projects.some(
+      (project: any) =>
+        String(project?.name || '').toLowerCase() === explicit.name.toLowerCase()
+    )
+    if (duplicate) {
+      return { ok: false, error: `Já existe um projeto cadastrado com o nome '${explicit.name}'.` }
+    }
+    name = explicit.name
+  } else {
+    const fallbackBase = path.basename(inspected.normalized) || 'Projeto'
+    name = nextUniqueProjectName(state.projects, fallbackBase)
+  }
+
+  const newProj = createProjectRecord(inspected.canonical, name, 'page')
   state.projects.push(newProj)
-  await stateManager.save(state)
-  return { ok: true, message: `Projeto '${newProj.name}' adicionado com sucesso!`, project: newProj }
+  return {
+    ok: true,
+    message: `Projeto '${newProj.name}' adicionado com sucesso!`,
+    project: newProj
+  }
+}
+
+function snapshotState(state: any) {
+  return {
+    projects: (state.projects || []).map((project: any) => ({ ...project })),
+    pendingRequests: (state.pendingRequests || []).map((request: any) => ({ ...request })),
+    activeProjects: { ...(state.activeProjects || {}) },
+    lastChatProjectId: state.lastChatProjectId,
+    hasLastChatProjectId: Object.prototype.hasOwnProperty.call(state, 'lastChatProjectId'),
+    terminalRules: (state.terminalRules || []).map((rule: any) => ({ ...rule })),
+    settings: { ...(state.settings || {}) }
+  }
+}
+
+function restoreState(state: any, snapshot: any): void {
+  if (Array.isArray(state.projects)) {
+    state.projects.splice(0, state.projects.length, ...snapshot.projects)
+  } else {
+    state.projects = snapshot.projects.slice()
+  }
+  if (Array.isArray(state.pendingRequests)) {
+    state.pendingRequests.splice(0, state.pendingRequests.length, ...snapshot.pendingRequests)
+  } else {
+    state.pendingRequests = snapshot.pendingRequests.slice()
+  }
+  state.activeProjects = { ...snapshot.activeProjects }
+  if (snapshot.hasLastChatProjectId) {
+    state.lastChatProjectId = snapshot.lastChatProjectId
+  } else {
+    delete state.lastChatProjectId
+  }
+  if (Array.isArray(state.terminalRules)) {
+    state.terminalRules.splice(0, state.terminalRules.length, ...snapshot.terminalRules)
+  } else {
+    state.terminalRules = snapshot.terminalRules.slice()
+  }
+  state.settings = { ...snapshot.settings }
+}
+
+async function persistWithRollback(
+  stateManager: CodeStateManager,
+  state: any,
+  snapshot: any
+): Promise<string | null> {
+  const saveError = await persistState(stateManager, state)
+  if (saveError) restoreState(state, snapshot)
+  return saveError
 }
 
 function getGitBranch(projectPath: string): string | null {
@@ -106,18 +218,103 @@ function getGitBranch(projectPath: string): string | null {
     }
     return null
   } catch {
+    // Not a readable git repository: report no branch.
     return null
   }
+}
+
+function validateRuleList(rules: unknown): RuleListValidation {
+  if (!Array.isArray(rules)) return { ok: false, error: 'Lista de regras inválida.' }
+  if (rules.length > MAX_TERMINAL_RULES) {
+    return {
+      ok: false,
+      error: `Limite de ${MAX_TERMINAL_RULES} regras excedido.`
+    }
+  }
+
+  const seenIds = new Set<string>()
+  const sanitized: TerminalRule[] = []
+
+  for (let index = 0; index < rules.length; index++) {
+    const raw = rules[index]
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      return { ok: false, error: `Regra inválida na posição ${index + 1}.` }
+    }
+
+    const id = typeof raw.id === 'string' ? raw.id.trim() : ''
+    if (!id || id.length > MAX_RULE_ID_LENGTH) {
+      return { ok: false, error: `Regra inválida na posição ${index + 1}: id inválido.` }
+    }
+    if (seenIds.has(id)) {
+      return { ok: false, error: `Regra duplicada na lista: '${id}'.` }
+    }
+    seenIds.add(id)
+
+    const pattern = typeof raw.pattern === 'string' ? raw.pattern.trim() : ''
+    if (!pattern || pattern.length > MAX_RULE_PATTERN_LENGTH) {
+      return {
+        ok: false,
+        error: `Regra inválida na posição ${index + 1}: padrão inválido.`
+      }
+    }
+
+    const action = raw.action
+    if (action !== 'allow' && action !== 'ask' && action !== 'block') {
+      return {
+        ok: false,
+        error: `Regra inválida na posição ${index + 1}: ação inválida.`
+      }
+    }
+
+    if (typeof raw.enabled !== 'boolean') {
+      return {
+        ok: false,
+        error: `Regra inválida na posição ${index + 1}: enabled deve ser booleano.`
+      }
+    }
+
+    const rule: TerminalRule = {
+      id,
+      pattern,
+      action: action as TerminalRuleAction,
+      enabled: raw.enabled
+    }
+
+    if (raw.group !== undefined) {
+      if (typeof raw.group !== 'string' || !RULE_GROUPS.includes(raw.group)) {
+        return {
+          ok: false,
+          error: `Regra inválida na posição ${index + 1}: grupo inválido.`
+        }
+      }
+      rule.group = raw.group
+    }
+
+    if (raw.source !== undefined) {
+      if (typeof raw.source !== 'string' || !RULE_SOURCES.includes(raw.source)) {
+        return {
+          ok: false,
+          error: `Regra inválida na posição ${index + 1}: origem inválida.`
+        }
+      }
+      rule.source = raw.source
+    }
+
+    sanitized.push(rule)
+  }
+
+  return { ok: true, rules: sanitized }
 }
 
 async function executeCodeSettings(
   args: Record<string, any>,
   stateManager: CodeStateManager,
-  _context?: ToolContext
+  context?: ToolContext
 ): Promise<any> {
   const action = String(args.action || 'get').toLowerCase()
   const state = await stateManager.load()
   const home = getHomeRoot()
+  const snapshot = snapshotState(state)
 
   if (action === 'get') {
     return {
@@ -139,31 +336,39 @@ async function executeCodeSettings(
 
     // A session that has never picked a project inherits the last chat selection.
     if (!activeId && state.lastChatProjectId) {
-      const last = state.projects.find((p: any) => p.id === state.lastChatProjectId)
+      const last = (state.projects || []).find(
+        (project: any) => project.id === state.lastChatProjectId
+      )
       if (last) {
         state.activeProjects[threadId] = last.id
-        await stateManager.save(state)
-        try {
-          const { attachProjectInstructions } = require('../core/project-instructions.ts')
-          await attachProjectInstructions(stateManager, state, {
-            threadId,
-            project: last,
-            force: true
-          })
-        } catch {}
+        const saveError = await persistWithRollback(stateManager, state, snapshot)
+        if (saveError) return { ok: false, error: saveError }
+        await tryAttachProjectInstructions(
+          stateManager,
+          state,
+          { threadId, project: last, force: true },
+          context
+        )
         activeId = last.id
         inherited = true
       } else {
         delete state.lastChatProjectId
-        await stateManager.save(state)
+        const saveError = await persistWithRollback(stateManager, state, snapshot)
+        if (saveError) return { ok: false, error: saveError }
       }
     }
 
     if (activeId && activeId !== 'home') {
-      const found = state.projects.find((p: any) => p.id === activeId)
+      const found = (state.projects || []).find((project: any) => project.id === activeId)
       if (found) {
         activeProject = found
         gitBranch = getGitBranch(found.path)
+      } else {
+        // Dangling active id (project removed): treat as Home and clear it.
+        delete state.activeProjects[threadId]
+        if (state.lastChatProjectId === activeId) delete state.lastChatProjectId
+        const saveError = await persistWithRollback(stateManager, state, snapshot)
+        if (saveError) return { ok: false, error: saveError }
       }
     }
 
@@ -185,7 +390,8 @@ async function executeCodeSettings(
     if (!projectId || projectId === 'home' || projectId === 'none') {
       delete state.activeProjects[threadId]
       delete state.lastChatProjectId
-      await stateManager.save(state)
+      const saveError = await persistWithRollback(stateManager, state, snapshot)
+      if (saveError) return { ok: false, error: saveError }
       return {
         ok: true,
         activeProject: null,
@@ -194,7 +400,7 @@ async function executeCodeSettings(
       }
     }
 
-    const matched = state.projects.find((p: any) => p.id === projectId)
+    const matched = (state.projects || []).find((project: any) => project.id === projectId)
     if (!matched) {
       return { ok: false, error: 'Projeto não encontrado.' }
     }
@@ -202,16 +408,15 @@ async function executeCodeSettings(
     state.activeProjects[threadId] = matched.id
     state.lastChatProjectId = matched.id
     matched.lastUsedAt = new Date().toISOString()
-    await stateManager.save(state)
+    const saveError = await persistWithRollback(stateManager, state, snapshot)
+    if (saveError) return { ok: false, error: saveError }
 
-    try {
-      const { attachProjectInstructions } = require('../core/project-instructions.ts')
-      await attachProjectInstructions(stateManager, state, {
-        threadId,
-        project: matched,
-        force: true
-      })
-    } catch {}
+    await tryAttachProjectInstructions(
+      stateManager,
+      state,
+      { threadId, project: matched, force: true },
+      context
+    )
 
     const gitBranch = getGitBranch(matched.path)
     return {
@@ -223,21 +428,26 @@ async function executeCodeSettings(
   }
 
   if (action === 'add_project') {
-    const res = await addProjectToState(args.path, args.name, stateManager)
-    if (res.ok && res.project && args.threadId) {
-      const threadId = String(args.threadId)
+    const res = addProjectToState(args.path, args.name, state)
+    if (!res.ok || !res.project) return res
+
+    const threadId = args.threadId ? String(args.threadId) : ''
+    if (threadId) {
       if (!state.activeProjects) state.activeProjects = {}
       state.activeProjects[threadId] = res.project.id
       state.lastChatProjectId = res.project.id
-      await stateManager.save(state)
-      try {
-        const { attachProjectInstructions } = require('../core/project-instructions.ts')
-        await attachProjectInstructions(stateManager, state, {
-          threadId,
-          project: res.project,
-          force: true
-        })
-      } catch {}
+    }
+
+    const saveError = await persistWithRollback(stateManager, state, snapshot)
+    if (saveError) return { ok: false, error: saveError }
+
+    if (threadId) {
+      await tryAttachProjectInstructions(
+        stateManager,
+        state,
+        { threadId, project: res.project, force: true },
+        context
+      )
       return {
         ...res,
         activeProject: res.project,
@@ -249,59 +459,106 @@ async function executeCodeSettings(
   }
 
   if (action === 'pick_project') {
-    const scriptPath = path.join(__dirname, '..', 'scripts', 'pick-folder.ps1')
+    const scriptPath = path.join(__dirname, '..', 'core', 'pick-folder.ps1')
+    const rawTitle =
+      typeof args.title === 'string'
+        ? args.title.trim().replace(/[\r\n]+/g, ' ').slice(0, 120)
+        : ''
+    const execArgs = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-STA', '-File', scriptPath]
+    if (rawTitle) execArgs.push('-Title', rawTitle)
+
+    let executable = 'powershell.exe'
+    try {
+      executable = resolveWindowsPowerShell() || executable
+    } catch (err) {
+      logTolerant(context, `[momai-code] Falha ao resolver PowerShell: ${errorMessage(err)}`)
+    }
+
     return new Promise((resolve) => {
-      cp.execFile(
-        'powershell.exe',
-        ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-STA', '-File', scriptPath],
-        { windowsHide: false, timeout: 120000 },
-        async (error: any, stdout: string) => {
-          if (error) {
-            return resolve({ ok: false, error: 'Seleção de pasta cancelada ou indisponível.' })
-          }
-          const chosen = stdout.trim()
-          if (!chosen) {
-            return resolve({ ok: true, canceled: true })
-          }
-          const addResult = await addProjectToState(chosen, undefined, stateManager)
-          if (addResult.ok && addResult.project && args.threadId) {
-            const threadId = String(args.threadId)
-            if (!state.activeProjects) state.activeProjects = {}
-            state.activeProjects[threadId] = addResult.project.id
-            state.lastChatProjectId = addResult.project.id
-            await stateManager.save(state)
+      let settled = false
+      const finish = (value: any) => {
+        if (settled) return
+        settled = true
+        resolve(value)
+      }
+
+      try {
+        cp.execFile(
+          executable,
+          execArgs,
+          { windowsHide: false, timeout: 120000 },
+          async (error: any, stdout: string) => {
             try {
-              const { attachProjectInstructions } = require('../core/project-instructions.ts')
-              await attachProjectInstructions(stateManager, state, {
-                threadId,
-                project: addResult.project,
-                force: true
-              })
-            } catch {}
-            return resolve({
-              ...addResult,
-              activeProject: addResult.project,
-              gitBranch: getGitBranch(addResult.project.path),
-              projects: state.projects
-            })
+              if (error) {
+                finish({ ok: false, error: 'Seleção de pasta cancelada ou indisponível.' })
+                return
+              }
+              const chosen = String(stdout || '').trim()
+              if (!chosen) {
+                finish({ ok: true, canceled: true })
+                return
+              }
+
+              const addResult = addProjectToState(chosen, undefined, state)
+              if (!addResult.ok || !addResult.project) {
+                finish(addResult)
+                return
+              }
+
+              const threadId = args.threadId ? String(args.threadId) : ''
+              if (threadId) {
+                if (!state.activeProjects) state.activeProjects = {}
+                state.activeProjects[threadId] = addResult.project.id
+                state.lastChatProjectId = addResult.project.id
+              }
+
+              const saveError = await persistWithRollback(stateManager, state, snapshot)
+              if (saveError) {
+                finish({ ok: false, error: saveError })
+                return
+              }
+
+              if (threadId) {
+                await tryAttachProjectInstructions(
+                  stateManager,
+                  state,
+                  { threadId, project: addResult.project, force: true },
+                  context
+                )
+                finish({
+                  ...addResult,
+                  activeProject: addResult.project,
+                  gitBranch: getGitBranch(addResult.project.path),
+                  projects: state.projects
+                })
+                return
+              }
+              finish(addResult)
+            } catch (err) {
+              finish({ ok: false, error: errorMessage(err) })
+            }
           }
-          return resolve(addResult)
-        }
-      )
+        )
+      } catch (err) {
+        finish({ ok: false, error: errorMessage(err) })
+      }
     })
   }
 
   if (action === 'remove_project') {
     const id = String(args.id || '').trim()
-    const index = state.projects.findIndex((p: any) => p.id === id)
+    const index = (state.projects || []).findIndex((project: any) => project.id === id)
     if (index >= 0) {
       const removed = state.projects.splice(index, 1)[0]
+      if (!state.activeProjects) state.activeProjects = {}
       // Clean active references
       for (const [thId, pId] of Object.entries(state.activeProjects || {})) {
         if (pId === id) delete state.activeProjects[thId]
       }
       if (state.lastChatProjectId === id) delete state.lastChatProjectId
-      await stateManager.save(state)
+
+      const saveError = await persistWithRollback(stateManager, state, snapshot)
+      if (saveError) return { ok: false, error: saveError }
       return { ok: true, message: `Projeto '${removed.name}' removido.` }
     }
     return { ok: false, error: 'Projeto não encontrado.' }
@@ -309,45 +566,75 @@ async function executeCodeSettings(
 
   if (action === 'rename_project') {
     const id = String(args.id || '').trim()
-    const newName = String(args.name || '').trim()
-    if (!newName) return { ok: false, error: 'Novo nome é obrigatório.' }
+    const explicit = validateExplicitProjectName(args.name)
+    if (!explicit.provided) return { ok: false, error: 'Novo nome é obrigatório.' }
+    if (explicit.error) return { ok: false, error: explicit.error }
 
-    const proj = state.projects.find((p: any) => p.id === id)
+    const proj = (state.projects || []).find((project: any) => project.id === id)
     if (!proj) return { ok: false, error: 'Projeto não encontrado.' }
 
     if (
       state.projects.some(
-        (p: any) => p.id !== id && p.name.toLowerCase() === newName.toLowerCase()
+        (project: any) =>
+          project.id !== id &&
+          String(project?.name || '').toLowerCase() === explicit.name.toLowerCase()
       )
     ) {
-      return { ok: false, error: `Já existe um projeto com o nome '${newName}'.` }
+      return { ok: false, error: `Já existe um projeto com o nome '${explicit.name}'.` }
     }
 
-    proj.name = newName
-    await stateManager.save(state)
-    return { ok: true, message: `Projeto renomeado para '${newName}'.` }
+    proj.name = explicit.name
+    const saveError = await persistWithRollback(stateManager, state, snapshot)
+    if (saveError) return { ok: false, error: saveError }
+    return { ok: true, message: `Projeto renomeado para '${explicit.name}'.` }
   }
 
   if (action === 'toggle_rule') {
     const id = String(args.id || '').trim()
-    const rule = state.terminalRules.find((r: any) => r.id === id)
+    const rule = (state.terminalRules || []).find((candidate: any) => candidate.id === id)
     if (rule) {
       rule.enabled = !rule.enabled
-      await stateManager.save(state)
+      const saveError = await persistWithRollback(stateManager, state, snapshot)
+      if (saveError) return { ok: false, error: saveError }
       return { ok: true, enabled: rule.enabled }
     }
     return { ok: false, error: 'Regra não encontrada.' }
   }
 
   if (action === 'add_rule') {
-    const pattern = String(args.pattern || '').trim()
-    const requested = String(args.ruleAction || args.action || 'ask').toLowerCase()
-    const ruleAction: TerminalRuleAction =
-      requested === 'allow' ? 'allow' : requested === 'block' ? 'block' : 'ask'
+    const pattern = typeof args.pattern === 'string'
+      ? args.pattern.trim()
+      : String(args.pattern ?? '').trim()
     if (!pattern) return { ok: false, error: 'Padrão da regra é obrigatório.' }
+    if (pattern.length > MAX_RULE_PATTERN_LENGTH) {
+      return {
+        ok: false,
+        error: `Padrão da regra excede o limite de ${MAX_RULE_PATTERN_LENGTH} caracteres.`
+      }
+    }
+
+    let ruleAction: TerminalRuleAction = 'ask'
+    if (args.ruleAction !== undefined && args.ruleAction !== null && args.ruleAction !== '') {
+      const requested = String(args.ruleAction).toLowerCase()
+      if (requested !== 'allow' && requested !== 'ask' && requested !== 'block') {
+        return {
+          ok: false,
+          error: `Ação de regra inválida: '${requested}'. Use allow, ask ou block.`
+        }
+      }
+      ruleAction = requested
+    }
+
+    if (!Array.isArray(state.terminalRules)) state.terminalRules = []
+    if (state.terminalRules.length >= MAX_TERMINAL_RULES) {
+      return {
+        ok: false,
+        error: `Limite de ${MAX_TERMINAL_RULES} regras atingido. Remova uma regra antes de adicionar outra.`
+      }
+    }
 
     const newRule: TerminalRule = {
-      id: `rule_usr_${Date.now()}`,
+      id: `rule_usr_${crypto.randomUUID()}`,
       pattern,
       action: ruleAction,
       enabled: true,
@@ -355,70 +642,133 @@ async function executeCodeSettings(
       source: 'user'
     }
     state.terminalRules.push(newRule)
-    await stateManager.save(state)
+    const saveError = await persistWithRollback(stateManager, state, snapshot)
+    if (saveError) return { ok: false, error: saveError }
     return { ok: true, message: 'Regra adicionada.', rule: newRule }
   }
 
   if (action === 'update_rule') {
     const id = String(args.id || '').trim()
-    const rule = state.terminalRules.find((r: any) => r.id === id)
+    const rule = (state.terminalRules || []).find((candidate: any) => candidate.id === id)
     if (!rule) return { ok: false, error: 'Regra não encontrada.' }
+
+    let nextAction: TerminalRuleAction = rule.action
+    let nextPattern: string = rule.pattern
+
     if (args.ruleAction !== undefined) {
       const requested = String(args.ruleAction).toLowerCase()
       if (requested !== 'allow' && requested !== 'ask' && requested !== 'block') {
-        return { ok: false, error: `Ação de regra inválida: '${requested}'. Use allow, ask ou block.` }
+        return {
+          ok: false,
+          error: `Ação de regra inválida: '${requested}'. Use allow, ask ou block.`
+        }
       }
-      rule.action = requested
+      nextAction = requested
     }
     if (args.pattern !== undefined) {
-      const pattern = String(args.pattern).trim()
+      const pattern = String(args.pattern ?? '').trim()
       if (!pattern) return { ok: false, error: 'Padrão da regra é obrigatório.' }
-      rule.pattern = pattern
+      if (pattern.length > MAX_RULE_PATTERN_LENGTH) {
+        return {
+          ok: false,
+          error: `Padrão da regra excede o limite de ${MAX_RULE_PATTERN_LENGTH} caracteres.`
+        }
+      }
+      nextPattern = pattern
     }
-    await stateManager.save(state)
+
+    rule.action = nextAction
+    rule.pattern = nextPattern
+    const saveError = await persistWithRollback(stateManager, state, snapshot)
+    if (saveError) return { ok: false, error: saveError }
     return { ok: true, message: 'Regra atualizada.', rule }
   }
 
   if (action === 'remove_rule') {
     const id = String(args.id || '').trim()
-    const index = state.terminalRules.findIndex((r: any) => r.id === id)
+    const index = (state.terminalRules || []).findIndex((candidate: any) => candidate.id === id)
     if (index >= 0) {
       state.terminalRules.splice(index, 1)
-      await stateManager.save(state)
+      const saveError = await persistWithRollback(stateManager, state, snapshot)
+      if (saveError) return { ok: false, error: saveError }
       return { ok: true, message: 'Regra removida.' }
     }
     return { ok: false, error: 'Regra não encontrada.' }
   }
 
   if (action === 'reorder_rules') {
-    const rules = args.rules
-    if (Array.isArray(rules)) {
-      state.terminalRules = rules
-      await stateManager.save(state)
-      return { ok: true, message: 'Ordem das regras atualizada.' }
+    const validated = validateRuleList(args.rules)
+    if (!validated.ok || !validated.rules) {
+      return { ok: false, error: validated.error || 'Lista de regras inválida.' }
     }
-    return { ok: false, error: 'Lista de regras inválida.' }
+    if (!Array.isArray(state.terminalRules)) state.terminalRules = []
+    state.terminalRules.splice(0, state.terminalRules.length, ...validated.rules)
+    const saveError = await persistWithRollback(stateManager, state, snapshot)
+    if (saveError) return { ok: false, error: saveError }
+    return { ok: true, message: 'Ordem das regras atualizada.' }
   }
 
   if (action === 'restore_presets') {
-    // Preserve custom rules, restore default presets
-    const customRules = state.terminalRules.filter((r: any) => r.source === 'user' || r.source === 'learned')
-    state.terminalRules = [...DEFAULT_PRESET_RULES, ...customRules]
-    await stateManager.save(state)
+    // Preserve custom rules, restore default presets (cloned: presets are never
+    // shared by reference with the stored state).
+    const currentRules = Array.isArray(state.terminalRules) ? state.terminalRules : []
+    const customRules = currentRules
+      .filter((rule: any) => rule && (rule.source === 'user' || rule.source === 'learned'))
+      .map((rule: any) => ({ ...rule }))
+    const presets = DEFAULT_PRESET_RULES.map((rule: TerminalRule) => ({ ...rule }))
+    const restored = [...presets, ...customRules]
+    if (restored.length > MAX_TERMINAL_RULES) {
+      return {
+        ok: false,
+        error: `Limite de ${MAX_TERMINAL_RULES} regras excedido ao restaurar presets.`
+      }
+    }
+    if (!Array.isArray(state.terminalRules)) state.terminalRules = []
+    state.terminalRules.splice(0, state.terminalRules.length, ...restored)
+    const saveError = await persistWithRollback(stateManager, state, snapshot)
+    if (saveError) return { ok: false, error: saveError }
     return { ok: true, message: 'Presets de regras restaurados.', rules: state.terminalRules }
   }
 
   if (action === 'update_settings') {
-    if (args.shell && ['auto', 'powershell', 'cmd'].includes(args.shell)) {
-      state.settings.shell = args.shell
+    if (!state.settings || typeof state.settings !== 'object') {
+      state.settings = { shell: 'powershell', defaultTimeoutMs: 30000 } as MomAiCodeSettings
     }
-    if (typeof args.defaultTimeoutMs === 'number' && args.defaultTimeoutMs >= 1000) {
-      state.settings.defaultTimeoutMs = args.defaultTimeoutMs
+
+    let nextShell = state.settings.shell
+    let nextTimeout = state.settings.defaultTimeoutMs
+
+    if (args.shell !== undefined) {
+      if (!['auto', 'powershell', 'cmd'].includes(args.shell)) {
+        return {
+          ok: false,
+          error: `Shell inválido: '${String(args.shell)}'. Use auto, powershell ou cmd.`
+        }
+      }
+      nextShell = args.shell
     }
-    if (typeof args.strictMode === 'boolean') {
-      state.settings.strictMode = args.strictMode
+
+    if (args.defaultTimeoutMs !== undefined) {
+      if (typeof args.defaultTimeoutMs !== 'number' || !Number.isFinite(args.defaultTimeoutMs)) {
+        return { ok: false, error: 'Timeout inválido: informe um número em milissegundos.' }
+      }
+      nextTimeout = Math.min(
+        MAX_TIMEOUT_MS,
+        Math.max(MIN_TIMEOUT_MS, Math.round(args.defaultTimeoutMs))
+      )
     }
-    await stateManager.save(state)
+
+    state.settings.shell = nextShell
+    state.settings.defaultTimeoutMs = nextTimeout
+    // strictMode was removed (dead configuration); ignore legacy payload keys
+    // and drop the legacy field if an old state still carries it.
+    const settingsRecord = state.settings as unknown as Record<string, unknown>
+    if (Object.prototype.hasOwnProperty.call(settingsRecord, 'strictMode')) {
+      delete settingsRecord.strictMode
+    }
+
+    const saveError = await persistWithRollback(stateManager, state, snapshot)
+    if (saveError) return { ok: false, error: saveError }
     return { ok: true, message: 'Configurações atualizadas.', settings: state.settings }
   }
 

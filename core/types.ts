@@ -41,10 +41,11 @@ export interface SingleUseGrant {
   id: string
   exactCommand: string
   expiresAt: string
-}export interface MomAiCodeSettings {
+}
+
+export interface MomAiCodeSettings {
   shell: 'auto' | 'powershell' | 'cmd'
   defaultTimeoutMs: number
-  strictMode: boolean
 }
 
 export interface MomAiCodeStorageState {
@@ -54,7 +55,7 @@ export interface MomAiCodeStorageState {
   activeProjects: Record<string, string> // threadId -> projectId
   /** Last project picked in the chat selector; new empty sessions inherit it. */
   lastChatProjectId?: string
-  /** `${threadId}:${projectId}` -> epoch ms of the last AGENTS.md attachment. */
+  /** JSON `[threadId, projectId]` key -> epoch ms of the last AGENTS.md attachment. */
   instructionAttachments?: Record<string, number>
   terminalRules: TerminalRule[]
   /** Legacy (host-owned grants now); kept for stored-state compatibility. */
@@ -62,11 +63,65 @@ export interface MomAiCodeStorageState {
   settings: MomAiCodeSettings
 }
 
+export interface StorageBridge {
+  get(key: string): Promise<unknown>
+  set(key: string, value: unknown): Promise<void>
+}
+
+export type StorageErrorCode =
+  | 'storage_invalid_bridge'
+  | 'storage_not_loaded'
+  | 'storage_read_failed'
+  | 'storage_write_failed'
+  | 'storage_corrupt'
+  | 'storage_future_version'
+  | 'storage_write_blocked'
+
 export interface CodeStateManager {
-  load(): Promise<MomAiCodeStorageState>
+  load(forceRefresh?: boolean): Promise<MomAiCodeStorageState>
   save(state: MomAiCodeStorageState): Promise<void>
+  mutate<T>(mutator: (draft: MomAiCodeStorageState) => T | Promise<T>): Promise<T>
   getState(): MomAiCodeStorageState
-  setBridge(storageBridge: { get: (k: string) => Promise<any>; set: (k: string, v: any) => Promise<void> }): void
+  setBridge(storageBridge: StorageBridge): void
+}
+
+export interface FileCheckpoint {
+  id: string
+  threadId: string
+  messageId?: string
+  timestamp: number
+  filePath: string
+  previousContent: string | null
+  /** Project/root context captured when the edit was recorded (optional for legacy data). */
+  projectId?: string
+  projectPath?: string
+  rootPath?: string
+}
+
+export interface CheckpointMetadata {
+  projectId?: string
+  projectPath?: string
+  rootPath?: string
+}
+
+export interface RollbackOptions {
+  messageId?: string
+  timestamp?: string | number
+  /** When provided, every restore target is revalidated against the current perimeter. */
+  state?: MomAiCodeStorageState
+}
+
+export interface RollbackErrorInfo {
+  filePath: string
+  error: string
+}
+
+export interface RollbackResult {
+  restoredCount: number
+  restoredFiles: string[]
+  failedCount: number
+  failedFiles: string[]
+  errors: RollbackErrorInfo[]
 }
 
 /**
@@ -88,15 +143,14 @@ export interface ToolContext {
   toolName: string
   args: Record<string, any>
   threadId?: string
+  /** Trusted message id supplied by the host for the current turn, when available. */
+  messageId?: string
   /** Epoch ms when the current chat turn started (turn-end hooks only). */
   turnStartedAt?: number
   /** Attachments of the current message, exposed as read-only source paths. */
   attachments?: TurnAttachment[]
   momai?: {
-    storage?: {
-      get: (key: string) => Promise<any>
-      set: (key: string, value: any) => Promise<void>
-    }
+    storage?: StorageBridge
     attachments?: TurnAttachment[]
     log?: (msg: string) => void
     sendEvent?: (type: string, data: any) => void

@@ -3,10 +3,18 @@ import type { ToolContext, TurnAttachment } from './core/types.ts'
 const { executeCodeBash } = require('./tools/bash.ts')
 const { executeCodeRead, executeCodeWrite, executeCodeEdit, executeCodeList } = require('./tools/files.ts')
 const { executeCodeAttach } = require('./tools/attachments.ts')
-const { executeCodeProjects, executeCodeProjectUse, executeCodeProjectRequest, executeCodeChatContext } = require('./tools/projects.ts')
+const {
+  executeCodeProjects,
+  executeCodeProjectUse,
+  executeCodeProjectRequest,
+  executeCodeChatContext
+} = require('./tools/projects.ts')
 const { executeCodeGlob, executeCodeGrep } = require('./tools/search.ts')
 const { executeCodeSettings } = require('./routes/settings.ts')
-const { executeCodeProjectConfirm, executeCodeProjectCancel } = require('./routes/projects.ts')
+const {
+  executeCodeProjectConfirm,
+  executeCodeProjectCancel
+} = require('./routes/projects.ts')
 const { executeCodeCommandPolicy } = require('./tools/policy.ts')
 const { executeCodeProcess } = require('./tools/process.ts')
 const { executeCodeRollback } = require('./tools/rollback.ts')
@@ -14,54 +22,144 @@ const { executeCodeTurnChanges, executeCodeChanges } = require('./tools/changes.
 
 const stateManager = new CodeStateManager()
 
-/** Attachments of the current message, however the host delivered them. */
-function resolveAttachments(payload: any, fallback: any): TurnAttachment[] | undefined {
-  const candidates = [
-    payload?.attachments,
-    payload?.context?.attachments,
-    fallback?.attachments
-  ]
-  for (const candidate of candidates) {
-    if (Array.isArray(candidate) && candidate.length > 0) return candidate
+type UnknownRecord = Record<string, any>
+
+interface NormalizedCall {
+  toolName: string
+  args: Record<string, any>
+  context: ToolContext
+}
+
+function isRecord(value: unknown): value is UnknownRecord {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function firstString(...values: unknown[]): string | undefined {
+  for (const value of values) {
+    if (typeof value === 'string' && value.trim().length > 0) return value.trim()
   }
   return undefined
 }
 
+function firstFiniteNumber(...values: unknown[]): number | undefined {
+  for (const value of values) {
+    if (typeof value === 'number' && Number.isFinite(value)) return value
+  }
+  return undefined
+}
+
+/** Root payload plus nested context/payload records, in priority order. */
+function collectSources(root: unknown): UnknownRecord[] {
+  if (!isRecord(root)) return []
+  const sources: UnknownRecord[] = [root]
+  if (isRecord(root.context)) sources.push(root.context)
+  if (isRecord(root.payload)) {
+    sources.push(root.payload)
+    if (isRecord(root.payload.context)) sources.push(root.payload.context)
+  }
+  return sources
+}
+
+/** Attachments of the current message, however the host delivered them. */
+function resolveAttachments(sources: UnknownRecord[]): TurnAttachment[] | undefined {
+  for (const source of sources) {
+    if (Array.isArray(source.attachments) && source.attachments.length > 0) {
+      return source.attachments as TurnAttachment[]
+    }
+  }
+  return undefined
+}
+
+function resolveArgs(sources: UnknownRecord[]): Record<string, any> {
+  for (const source of sources) {
+    if (isRecord(source.args)) return source.args
+  }
+  return {}
+}
+
+function normalizeStringCall(
+  toolName: string,
+  maybeArgs: unknown,
+  maybeContext: unknown
+): NormalizedCall {
+  const args = isRecord(maybeArgs) ? maybeArgs : {}
+  const sources = collectSources(maybeContext)
+  const contextRecord = isRecord(maybeContext) ? maybeContext : undefined
+  const momai = contextRecord
+    ? isRecord(contextRecord.momai)
+      ? contextRecord.momai
+      : contextRecord
+    : undefined
+  const context: ToolContext = {
+    toolName,
+    args,
+    threadId: firstString(...sources.map((source) => source.threadId)),
+    turnStartedAt: firstFiniteNumber(...sources.map((source) => source.turnStartedAt)),
+    attachments: resolveAttachments(sources),
+    momai
+  }
+  return { toolName, args, context }
+}
+
+function normalizeObjectCall(payload: UnknownRecord): NormalizedCall {
+  const sources = collectSources(payload)
+  const toolName = firstString(payload.toolName, payload.tool, payload.name) || ''
+  const args = resolveArgs(sources)
+
+  let momai: UnknownRecord | undefined
+  if (isRecord(payload.momai)) {
+    momai = payload.momai
+  } else if (isRecord(payload.context)) {
+    momai = isRecord(payload.context.momai) ? payload.context.momai : payload.context
+  } else if (isRecord(payload.payload)) {
+    if (isRecord(payload.payload.momai)) momai = payload.payload.momai
+    else if (isRecord(payload.payload.context)) {
+      momai = isRecord(payload.payload.context.momai)
+        ? payload.payload.context.momai
+        : payload.payload.context
+    }
+  }
+
+  const context: ToolContext = {
+    toolName,
+    args,
+    threadId: firstString(...sources.map((source) => source.threadId)),
+    turnStartedAt: firstFiniteNumber(...sources.map((source) => source.turnStartedAt)),
+    attachments: resolveAttachments(sources),
+    momai
+  }
+  return { toolName, args, context }
+}
+
+function errorResult(error: unknown, toolName?: string): Record<string, any> {
+  const message =
+    isRecord(error) && typeof error.message === 'string' && error.message
+      ? error.message
+      : typeof error === 'string' && error
+        ? error
+        : 'Erro desconhecido.'
+  const result: Record<string, any> = { ok: false, error: message }
+  if (isRecord(error) && typeof error.code === 'string' && error.code) {
+    result.errorCode = error.code
+  }
+  if (toolName) {
+    result.instruction = `Erro na execução de ${toolName}: ${message}`
+  }
+  return result
+}
+
 async function execute(payloadOrTool: any, maybeArgs?: any, maybeContext?: any): Promise<any> {
-  let toolName: string
-  let args: Record<string, any>
-  let context: ToolContext
+  let call: NormalizedCall
 
   if (typeof payloadOrTool === 'string') {
-    toolName = payloadOrTool
-    args = (maybeArgs && typeof maybeArgs === 'object') ? maybeArgs : {}
-    context = {
-      toolName,
-      args,
-      threadId: (maybeContext as any)?.threadId,
-      turnStartedAt: (maybeContext as any)?.turnStartedAt,
-      attachments: resolveAttachments(undefined, maybeContext),
-      momai: maybeContext
-    }
-  } else if (payloadOrTool && typeof payloadOrTool === 'object') {
-    toolName = String(payloadOrTool.toolName || payloadOrTool.tool || payloadOrTool.name || '')
-    args = (payloadOrTool.args && typeof payloadOrTool.args === 'object')
-      ? payloadOrTool.args
-      : (payloadOrTool.payload?.args || {})
-    context = {
-      toolName,
-      args,
-      threadId: payloadOrTool.threadId || payloadOrTool.payload?.threadId,
-      turnStartedAt:
-        typeof payloadOrTool.turnStartedAt === 'number'
-          ? payloadOrTool.turnStartedAt
-          : payloadOrTool.context?.turnStartedAt,
-      attachments: resolveAttachments(payloadOrTool, undefined),
-      momai: payloadOrTool.momai || payloadOrTool.context
-    }
+    call = normalizeStringCall(payloadOrTool, maybeArgs, maybeContext)
+  } else if (isRecord(payloadOrTool)) {
+    call = normalizeObjectCall(payloadOrTool)
   } else {
-    return { ok: false, error: 'Formato de chamada inválido.' }
+    return errorResult('Formato de chamada inválido.')
   }
+
+  const { toolName, args, context } = call
 
   // Bind storage bridge if provided by host
   if (context.momai?.storage) {
@@ -115,17 +213,10 @@ async function execute(payloadOrTool: any, maybeArgs?: any, maybeContext?: any):
         return await executeCodeChanges(args, stateManager, context)
 
       default:
-        return {
-          ok: false,
-          error: `Ferramenta desconhecida: '${toolName}'.`
-        }
+        return errorResult(`Ferramenta desconhecida: '${toolName}'.`)
     }
-  } catch (err: any) {
-    return {
-      ok: false,
-      error: err?.message || String(err),
-      instruction: `Erro na execução de ${toolName}: ${err?.message || err}`
-    }
+  } catch (err) {
+    return errorResult(err, toolName)
   }
 }
 

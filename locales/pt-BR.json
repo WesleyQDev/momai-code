@@ -1,4 +1,14 @@
 {
   "name": "MomAI Code",
-  "description": "Ferramentas de código: terminal seguro, leitura e edição de arquivos, projetos de trabalho e regras do terminal com aprovação do usuário."
+  "description": "Ferramentas de código: terminal seguro, leitura e edição de arquivos, projetos de trabalho e regras do terminal com aprovação do usuário.",
+  "category": "developer",
+  "tags": [
+    "código",
+    "terminal",
+    "bash",
+    "arquivos",
+    "projetos",
+    "desenvolvedor"
+  ],
+  "storage_description": "Projetos de trabalho, pedidos pendentes de autorização, projeto ativo por conversa e regras do terminal."
 }

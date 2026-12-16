@@ -1,7 +1,32 @@
 import type { ToolContext, CodeStateManager } from '../core/types.ts'
-const { resolveCommandRoot } = require('../core/perimeter.ts')
+const { resolveCommandRoot, getCommandAllowedRoots } = require('../core/perimeter.ts')
+const { evaluateCommandPolicy } = require('../core/rules-engine.ts')
 const { runProcess, buildRunEnv } = require('../core/process-runner.ts')
 const { startBackgroundProcess } = require('../core/processes.ts')
+
+interface BashToolResult {
+  ok: boolean
+  error?: string
+  instruction?: string
+}
+
+interface StartedProcessInfo {
+  id: string
+  pid: number
+  file: string
+  shell: string
+}
+
+interface RunProcessResult {
+  exitCode: number
+  stdout: string
+  stderr: string
+  durationMs: number
+  cwd: string
+  timedOut: boolean
+  shell: string
+  background?: StartedProcessInfo
+}
 
 /**
  * Runs a shell command in the active project root.
@@ -9,17 +34,23 @@ const { startBackgroundProcess } = require('../core/processes.ts')
  * Dangerous commands are handled by the host permission gate before this code
  * runs: `code_bash` declares `permission.policyTool = code_command_policy`, the
  * host asks the user when a terminal rule matches and only then executes the
- * call. By the time this function runs, the call is already authorized.
+ * call. As defense in depth the executor re-evaluates the command and refuses
+ * any hard `deny` (block rules, whole-tree deletes) even if the gate was
+ * bypassed or the state changed after approval.
  *
  * `background: true` starts the command detached and returns at once with a
  * shellID; `code_process` lists, reads and stops those processes.
  */
 async function executeCodeBash(
-  args: Record<string, any>,
+  args: Record<string, unknown>,
   stateManager: CodeStateManager,
   context?: ToolContext
-): Promise<any> {
-  const command = String(args.command || '').trim()
+): Promise<BashToolResult> {
+  if (!args || typeof args !== 'object' || Array.isArray(args)) {
+    return { ok: false, error: 'Argumentos inválidos.' }
+  }
+  const rawCommand = (args as Record<string, unknown>).command
+  const command = typeof rawCommand === 'string' ? rawCommand.trim() : ''
   if (!command) {
     return {
       ok: false,
@@ -27,16 +58,34 @@ async function executeCodeBash(
     }
   }
 
-  const timeoutMs = typeof args.timeoutMs === 'number' ? args.timeoutMs : undefined
-  const background = args.background === true
+  const rawTimeout = (args as Record<string, unknown>).timeoutMs
+  const timeoutMs =
+    typeof rawTimeout === 'number' && Number.isFinite(rawTimeout) && rawTimeout > 0
+      ? rawTimeout
+      : undefined
+  const background = (args as Record<string, unknown>).background === true
   const threadId = context?.threadId
 
   const state = await stateManager.load()
   const baseRoot = resolveCommandRoot(state, args, threadId)
 
+  // Defense in depth: never execute a hard-denied command even if the host
+  // gate was skipped or the state changed between policy and execution.
+  const policy = evaluateCommandPolicy(command, state, {
+    cwd: baseRoot.path,
+    allowedRoots: getCommandAllowedRoots(state, baseRoot),
+    shell: state?.settings?.shell
+  })
+  if (policy.policy === 'deny') {
+    return {
+      ok: false,
+      error: policy.reason || 'Comando bloqueado pelas regras de segurança do terminal.'
+    }
+  }
+
   // Update lastUsedAt if running inside a defined project (throttle save to once every 5 minutes)
   if (!baseRoot.isHome) {
-    const proj = state.projects.find((p) => p.id === baseRoot.id)
+    const proj = (state.projects || []).find((p) => p.id === baseRoot.id)
     if (proj) {
       const lastUsedMs = proj.lastUsedAt ? new Date(proj.lastUsedAt).getTime() : 0
       if (Date.now() - lastUsedMs > 5 * 60 * 1000) {
@@ -47,7 +96,7 @@ async function executeCodeBash(
   }
 
   if (background) {
-    const started = startBackgroundProcess(command, baseRoot.path, {
+    const started: StartedProcessInfo = startBackgroundProcess(command, baseRoot.path, {
       shellPreference: state.settings.shell,
       threadId,
       env: buildRunEnv(process.env)
@@ -70,13 +119,13 @@ async function executeCodeBash(
     return { ok: true, instruction: JSON.stringify(payload) }
   }
 
-  const result = await runProcess(command, baseRoot.path, {
+  const result: RunProcessResult = await runProcess(command, baseRoot.path, {
     timeoutMs: timeoutMs || state.settings.defaultTimeoutMs,
     shellPreference: state.settings.shell,
     threadId
   })
 
-  const responsePayload: Record<string, any> = {
+  const responsePayload: Record<string, unknown> = {
     ok: result.exitCode === 0,
     exitCode: result.exitCode,
     base: baseRoot.name,

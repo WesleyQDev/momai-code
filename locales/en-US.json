@@ -1,4 +1,14 @@
 {
   "name": "MomAI Code",
-  "description": "Code tools: safe terminal, file read and edit, project workspaces, and ordered terminal rules with user approval."
+  "description": "Code tools: safe terminal, file read and edit, project workspaces, and ordered terminal rules with user approval.",
+  "category": "developer",
+  "tags": [
+    "code",
+    "terminal",
+    "bash",
+    "files",
+    "projects",
+    "developer"
+  ],
+  "storage_description": "Work projects, pending authorization requests, the active project per conversation, and terminal rules."
 }

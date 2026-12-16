@@ -1,13 +1,19 @@
 const fs = require('node:fs')
 const path = require('node:path')
 const { spawn, execSync } = require('node:child_process')
+const { StringDecoder } = require('node:string_decoder')
 
 import type { ToolContext, CodeStateManager } from '../core/types.ts'
-const { validatePerimeter } = require('../core/perimeter.ts')
+const { validatePerimeter, isInsideOrEqual, resolveCanonicalPath } = require('../core/perimeter.ts')
 const { attachmentReadRoots } = require('../core/attachments.ts')
-const { IGNORED_DIRS, BINARY_EXTENSIONS } = require('../core/ignore.ts')
+const {
+  IGNORED_DIRS,
+  BINARY_EXTENSIONS,
+  isSensitiveFileName,
+  decodeUtf8Strict,
+  walkProject
+} = require('../core/ignore.ts')
 const { projectInstructionsField } = require('../core/project-instructions.ts')
-
 
 const DEFAULT_GLOB_LIMIT = 50
 const MAX_GLOB_LIMIT = 200
@@ -15,21 +21,76 @@ const DEFAULT_GREP_LIMIT = 30
 const MAX_GREP_LIMIT = 100
 const MAX_GREP_FILE_BYTES = 2 * 1024 * 1024
 const MAX_GREP_CONTEXT_LINES = 3
+const MAX_GLOB_PATTERN_LENGTH = 512
+const MAX_GLOB_ALTERNATIVES = 64
+const MAX_GLOB_BRACE_DEPTH = 8
+const MAX_GLOB_SCAN_ENTRIES = 20000
+const MAX_GLOB_DURATION_MS = 4000
+const MAX_GREP_SCANNED_FILES = 1500
+const MAX_GREP_SCANNED_ENTRIES = 20000
+const MAX_GREP_DURATION_MS = 4000
+const MAX_GREP_LINE_LENGTH = 10000
+const MAX_RG_STDOUT_BYTES = 8 * 1024 * 1024
+const MAX_REGEX_PATTERN_LENGTH = 500
+
+function toPositiveNumber(value: any, fallback: number): number {
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) return value
+  if (typeof value === 'string' && value.trim() !== '') {
+    const parsed = Number(value.trim())
+    if (Number.isFinite(parsed) && parsed > 0) return parsed
+  }
+  return fallback
+}
+
+function toBooleanArg(value: any, fallback = false): boolean {
+  if (typeof value === 'boolean') return value
+  if (typeof value === 'string') {
+    const normalized = value.trim().toLowerCase()
+    if (normalized === 'true') return true
+    if (normalized === 'false') return false
+  }
+  return fallback
+}
 
 function escapeRegexChar(ch: string): string {
   return /[.*+?^${}()|[\]\\]/.test(ch) ? `\\${ch}` : ch
 }
 
-/** Expands simple `{a,b}` groups (no nesting) into one pattern per alternative. */
+/** Expands simple `{a,b}` groups (no nesting) into one pattern per alternative, with hard bounds. */
 function expandBraces(pattern: string): string[] {
-  const start = pattern.indexOf('{')
-  if (start === -1) return [pattern]
-  const end = pattern.indexOf('}', start)
-  if (end === -1) return [pattern]
-  const prefix = pattern.slice(0, start)
-  const body = pattern.slice(start + 1, end)
-  const suffix = pattern.slice(end + 1)
-  return body.split(',').flatMap((alternative) => expandBraces(prefix + alternative + suffix))
+  const results: string[] = []
+  const expand = (current: string, depth: number): void => {
+    if (depth > MAX_GLOB_BRACE_DEPTH) {
+      throw new Error('Padrão glob muito complexo: grupos de alternância aninhados demais.')
+    }
+    const start = current.indexOf('{')
+    if (start === -1) {
+      results.push(current)
+      if (results.length > MAX_GLOB_ALTERNATIVES) {
+        throw new Error(`Padrão glob muito complexo: limite de ${MAX_GLOB_ALTERNATIVES} alternativas excedido.`)
+      }
+      return
+    }
+    const end = current.indexOf('}', start + 1)
+    if (end === -1) {
+      results.push(current)
+      if (results.length > MAX_GLOB_ALTERNATIVES) {
+        throw new Error(`Padrão glob muito complexo: limite de ${MAX_GLOB_ALTERNATIVES} alternativas excedido.`)
+      }
+      return
+    }
+    const prefix = current.slice(0, start)
+    const body = current.slice(start + 1, end)
+    const suffix = current.slice(end + 1)
+    for (const alternative of body.split(',')) {
+      expand(prefix + alternative + suffix, depth + 1)
+      if (results.length > MAX_GLOB_ALTERNATIVES) {
+        throw new Error(`Padrão glob muito complexo: limite de ${MAX_GLOB_ALTERNATIVES} alternativas excedido.`)
+      }
+    }
+  }
+  expand(pattern, 0)
+  return results
 }
 
 /**
@@ -68,6 +129,9 @@ export interface GlobFilter {
 /** Builds a glob matcher: `src/**\/*.ts` matches paths, `*.ts` matches file names. */
 function createGlobFilter(rawPattern: string): GlobFilter {
   const pattern = String(rawPattern || '*').trim().replace(/\\/g, '/') || '*'
+  if (pattern.length > MAX_GLOB_PATTERN_LENGTH) {
+    throw new Error(`Padrão glob muito longo (limite ${MAX_GLOB_PATTERN_LENGTH} caracteres).`)
+  }
   const alternatives = expandBraces(pattern).map(globAlternativeToRegexSource)
   const rx = new RegExp(`^(?:${alternatives.join('|')})$`, 'i')
   const matchesPath = pattern.includes('/')
@@ -78,33 +142,16 @@ function createGlobFilter(rawPattern: string): GlobFilter {
   }
 }
 
-function toPosixPath(value: string): string {
-  return value.split(path.sep).join('/')
-}
-
-interface DirectoryEntry {
-  name: string
-  isDirectory: boolean
-  isSymlink: boolean
-}
-
-/** Reads a directory in a deterministic order (directories first, then names). */
-function listDirectory(dir: string): DirectoryEntry[] {
-  try {
-    return fs
-      .readdirSync(dir, { withFileTypes: true })
-      .map((item: any) => ({
-        name: item.name,
-        isDirectory: item.isDirectory(),
-        isSymlink: item.isSymbolicLink()
-      }))
-      .sort((a: DirectoryEntry, b: DirectoryEntry) => {
-        if (a.isDirectory !== b.isDirectory) return a.isDirectory ? -1 : 1
-        return a.name.localeCompare(b.name)
-      })
-  } catch {
-    return []
-  }
+function isInsideAttachmentRoots(canonicalPath: string, context?: ToolContext): boolean {
+  const roots = attachmentReadRoots(context)
+  if (roots.length === 0) return false
+  return roots.some((root) => {
+    try {
+      return isInsideOrEqual(canonicalPath, resolveCanonicalPath(root))
+    } catch {
+      return false
+    }
+  })
 }
 
 async function executeCodeGlob(
@@ -112,12 +159,31 @@ async function executeCodeGlob(
   stateManager: CodeStateManager,
   context?: ToolContext
 ): Promise<any> {
-  const pattern = String(args.pattern || '*').trim() || '*'
-  const searchPath = String(args.path || '.').trim() || '.'
-  const limit =
-    typeof args.limit === 'number' && args.limit > 0
-      ? Math.min(args.limit, MAX_GLOB_LIMIT)
-      : DEFAULT_GLOB_LIMIT
+  if (args.pattern === undefined || args.pattern === null) {
+    return { ok: false, error: 'Parâmetro obrigatório ausente: pattern.' }
+  }
+  if (typeof args.pattern !== 'string') {
+    return { ok: false, error: 'Parâmetro pattern inválido: deve ser texto.' }
+  }
+  const pattern = args.pattern.trim()
+  if (!pattern) {
+    return { ok: false, error: 'Parâmetro obrigatório ausente: pattern.' }
+  }
+  if (args.path !== undefined && args.path !== null && typeof args.path !== 'string') {
+    return { ok: false, error: 'Parâmetro path inválido: deve ser texto.' }
+  }
+  const searchPath = typeof args.path === 'string' && args.path.trim() ? args.path.trim() : '.'
+  const limit = Math.min(
+    Math.floor(toPositiveNumber(args.limit, DEFAULT_GLOB_LIMIT)),
+    MAX_GLOB_LIMIT
+  )
+
+  let matcher: GlobFilter
+  try {
+    matcher = createGlobFilter(pattern)
+  } catch (err: any) {
+    return { ok: false, error: err?.message || String(err) }
+  }
 
   const state = await stateManager.load()
   const perimeter = validatePerimeter(searchPath, state, args.project, context?.threadId)
@@ -126,42 +192,57 @@ async function executeCodeGlob(
     return { ok: false, error: `Diretório não encontrado: '${searchPath}'.` }
   }
 
-  const matcher = createGlobFilter(pattern)
-  const matches: string[] = []
-
-  const considerFile = (fullPath: string, name: string): void => {
-    if (matches.length >= limit) return
-    const relative = toPosixPath(path.relative(perimeter.canonicalPath, fullPath)) || name
-    if (matcher.test(relative, name)) matches.push(relative)
-  }
-
   const rootStat = fs.statSync(perimeter.canonicalPath)
-  if (rootStat.isDirectory()) {
-    const walk = (dir: string): void => {
-      if (matches.length >= limit) return
-      for (const item of listDirectory(dir)) {
-        if (matches.length >= limit) break
-        const fullPath = path.join(dir, item.name)
-        if (item.isDirectory) {
-          if (!IGNORED_DIRS.has(item.name)) walk(fullPath)
-          continue
-        }
-        if (item.isSymlink) {
-          // Only follow file symlinks; directory links could cycle.
-          try {
-            if (fs.statSync(fullPath).isFile()) considerFile(fullPath, item.name)
-          } catch {
-            /* broken link */
-          }
-          continue
-        }
-        considerFile(fullPath, item.name)
-      }
+  if (rootStat.isFile() && isSensitiveFileName(path.basename(perimeter.canonicalPath))) {
+    return {
+      ok: false,
+      error: `Acesso negado: '${path.basename(perimeter.canonicalPath)}' é um arquivo sensível (credenciais/segredos).`
     }
-    walk(perimeter.canonicalPath)
-  } else {
-    considerFile(perimeter.canonicalPath, path.basename(perimeter.canonicalPath))
   }
+
+  const matches: string[] = []
+  const errors: string[] = []
+  let scanTruncated = false
+  let matchedMoreThanLimit = false
+  const recordError = (error: unknown, fullPath: string) => {
+    if (errors.length >= 20) return
+    const relative = path.relative(perimeter.canonicalPath, fullPath).split(path.sep).join('/')
+    errors.push(`${relative || '.'}: ${(error as any)?.message || String(error)}`)
+  }
+
+  if (rootStat.isDirectory()) {
+    walkProject({
+      root: perimeter.canonicalPath,
+      maxScanned: MAX_GLOB_SCAN_ENTRIES,
+      deadline: Date.now() + MAX_GLOB_DURATION_MS,
+      includeDirectories: false,
+      followSymlinks: true,
+      allowedRoots: [perimeter.canonicalPath],
+      skipSensitive: true,
+      respectGitignore: false,
+      onEntry: (entry: any) => {
+        if (!entry.isFile) return true
+        if (matcher.test(entry.relativePath, entry.name)) {
+          matches.push(entry.relativePath)
+          if (matches.length >= limit + 1) {
+            matchedMoreThanLimit = true
+            return false
+          }
+        }
+        return true
+      },
+      onError: (error: unknown, fullPath: string) => recordError(error, fullPath),
+      onTruncated: () => {
+        scanTruncated = true
+      }
+    })
+  } else if (rootStat.isFile()) {
+    const name = path.basename(perimeter.canonicalPath)
+    if (matcher.test(name, name)) matches.push(name)
+  }
+
+  const shown = matches.slice(0, limit)
+  const hasMore = matchedMoreThanLimit || matches.length > limit || scanTruncated
 
   const projectFields = await projectInstructionsField(
     stateManager,
@@ -177,10 +258,12 @@ async function executeCodeGlob(
       base: perimeter.baseRoot.name,
       path: perimeter.canonicalPath,
       pattern,
-      matchesCount: matches.length,
-      hasMore: matches.length >= limit,
+      matchesCount: shown.length,
+      hasMore,
+      ...(scanTruncated ? { truncated: true } : {}),
+      ...(errors.length > 0 ? { errors: errors.slice(0, 10), errorCount: errors.length } : {}),
       ...projectFields,
-      matches
+      matches: shown
     })
   }
 }
@@ -207,9 +290,87 @@ function resolveRipgrepPath(): string | null {
       cachedRipgrepPath = test.split(/\r?\n/)[0].trim()
       return cachedRipgrepPath
     }
-  } catch {}
+  } catch {
+    /* ripgrep is optional; the JS fallback takes over */
+  }
   cachedRipgrepPath = null
   return null
+}
+
+function resetRipgrepCache(): void {
+  cachedRipgrepPath = undefined
+}
+
+function setRipgrepPathForTests(value: string | null | undefined): void {
+  cachedRipgrepPath = value
+}
+
+/** Rejects regular expressions with nested quantifiers that can backtrack catastrophically. */
+function hasNestedQuantifierRisk(source: string): boolean {
+  const stack: Array<{ hasQuantifier: boolean; hasAlternation: boolean }> = [
+    { hasQuantifier: false, hasAlternation: false }
+  ]
+  let escaped = false
+  let inClass = false
+  for (let i = 0; i < source.length; i++) {
+    const ch = source[i]
+    if (escaped) {
+      // Backreferences can also drive super-linear backtracking; let them
+      // through only when short and simple, reject obvious ones alongside risk.
+      if (ch >= '1' && ch <= '9') return true
+      escaped = false
+      continue
+    }
+    if (ch === '\\') {
+      escaped = true
+      continue
+    }
+    if (inClass) {
+      if (ch === ']') inClass = false
+      continue
+    }
+    if (ch === '[') {
+      inClass = true
+      continue
+    }
+    if (ch === '(') {
+      stack.push({ hasQuantifier: false, hasAlternation: false })
+      continue
+    }
+    if (ch === ')') {
+      const group = stack.pop() || { hasQuantifier: false, hasAlternation: false }
+      const next = source[i + 1]
+      if (
+        (group.hasQuantifier || group.hasAlternation) &&
+        next &&
+        '*+?{'.includes(next)
+      ) {
+        return true
+      }
+      const parent = stack[stack.length - 1]
+      if (parent) {
+        if (group.hasQuantifier) parent.hasQuantifier = true
+        if (group.hasAlternation) parent.hasAlternation = true
+      }
+      continue
+    }
+    if (ch === '|') {
+      const current = stack[stack.length - 1]
+      if (current) current.hasAlternation = true
+      continue
+    }
+    if (ch === '*' || ch === '+' || ch === '?') {
+      const current = stack[stack.length - 1]
+      if (current) current.hasQuantifier = true
+      continue
+    }
+    if (ch === '{' && /^\{\d+(?:,\d*)?\}/.test(source.slice(i))) {
+      const current = stack[stack.length - 1]
+      if (current) current.hasQuantifier = true
+      continue
+    }
+  }
+  return false
 }
 
 async function runRipgrepSearch(
@@ -256,21 +417,124 @@ async function runRipgrepSearch(
       args.push('--glob', `!*${binExt}`)
     }
 
-    args.push(query, targetArg)
+    // `--` terminates option parsing so a query or target starting with `-`
+    // can never be interpreted as a ripgrep flag (e.g. `--pre`).
+    args.push('--', query, targetArg)
 
     let child: any
+    let settled = false
     let timedOut = false
-    const timer = setTimeout(() => {
-      timedOut = true
+    let capExceeded = false
+    let hitLimit = false
+    let totalBytes = 0
+    let lineBuffer = ''
+    const decoder = new StringDecoder('utf8')
+    const matches: GrepMatch[] = []
+    let currentFile = ''
+    const contextBuf: { line: number; text: string }[] = []
+
+    const killChild = (): void => {
       try {
         if (child?.pid) {
           if (process.platform === 'win32') {
             execSync(`taskkill /pid ${child.pid} /T /F`, { stdio: 'ignore', windowsHide: true })
           } else {
-            process.kill(-child.pid, 'SIGKILL')
+            try {
+              process.kill(-child.pid, 'SIGKILL')
+            } catch {
+              child.kill('SIGKILL')
+            }
           }
         }
-      } catch {}
+      } catch {
+        /* process may already be gone */
+      }
+    }
+
+    const handleLine = (line: string): void => {
+      if (!line.trim()) return
+      if (matches.length >= options.limit + 1) return
+      let parsed: any
+      try {
+        parsed = JSON.parse(line)
+      } catch {
+        return
+      }
+      try {
+        if (parsed.type === 'begin') {
+          currentFile = String(parsed.data?.path?.text || '')
+            .replace(/^\.[/\\]?/, '')
+            .replace(/\\/g, '/')
+          contextBuf.length = 0
+        } else if (parsed.type === 'context') {
+          const num = parsed.data?.line_number || 0
+          const rawText = typeof parsed.data?.lines?.text === 'string' ? parsed.data.lines.text : ''
+          const text = rawText.replace(/\r?\n$/, '').trim()
+          contextBuf.push({ line: num, text })
+          if (contextBuf.length > 20) contextBuf.shift()
+
+          if (matches.length > 0 && options.contextLines && options.contextLines > 0) {
+            const last = matches[matches.length - 1]
+            if (last.file === (currentFile || path.basename(canonicalPath)) && num > last.line && num <= last.line + options.contextLines) {
+              last.after = last.after || []
+              last.after.push(text)
+            }
+          }
+        } else if (parsed.type === 'match') {
+          const num = parsed.data?.line_number || 0
+          const rawText = typeof parsed.data?.lines?.text === 'string' ? parsed.data.lines.text : ''
+          const text = rawText.replace(/\r?\n$/, '').trim()
+          const before = (options.contextLines && options.contextLines > 0)
+            ? contextBuf.filter((c) => c.line < num && c.line >= num - options.contextLines).map((c) => c.text)
+            : undefined
+
+          const entry: GrepMatch = {
+            file: currentFile || (isFile ? path.basename(canonicalPath) : ''),
+            line: num,
+            content: text
+          }
+          if (before && before.length > 0) entry.before = before
+          matches.push(entry)
+          if (matches.length >= options.limit + 1) {
+            hitLimit = true
+            if (!settled) killChild()
+            return
+          }
+        } else if (parsed.type === 'end') {
+          if (matches.length > 0 && options.contextLines && options.contextLines > 0) {
+            const last = matches[matches.length - 1]
+            const matchFile = currentFile || path.basename(canonicalPath)
+            if (last.file === matchFile && (!last.after || last.after.length === 0)) {
+              try {
+                const targetFilePath = isFile ? canonicalPath : path.join(cwd, currentFile)
+                const stat = fs.statSync(targetFilePath)
+                if (stat.size > 0) {
+                  const buf = Buffer.alloc(1)
+                  const fd = fs.openSync(targetFilePath, 'r')
+                  try {
+                    fs.readSync(fd, buf, 0, 1, stat.size - 1)
+                  } finally {
+                    fs.closeSync(fd)
+                  }
+                  if (buf[0] === 10) {
+                    last.after = ['']
+                  }
+                }
+              } catch {
+                /* best effort context marker */
+              }
+            }
+          }
+          contextBuf.length = 0
+        }
+      } catch {
+        /* ignore malformed ripgrep line */
+      }
+    }
+
+    const timer = setTimeout(() => {
+      timedOut = true
+      killChild()
     }, 4000)
 
     try {
@@ -285,95 +549,64 @@ async function runRipgrepSearch(
       return
     }
 
-    let stdoutData = ''
-    child.stdout?.on('data', (chunk: Buffer) => {
-      stdoutData += chunk.toString('utf-8')
-    })
-
-    child.on('close', (code: number) => {
+    const finish = (result: { ok: boolean; results: GrepMatch[]; searchTruncated?: boolean }) => {
+      if (settled) return
+      settled = true
       clearTimeout(timer)
-      if (timedOut) {
-        resolve({ ok: false, results: [], searchTruncated: true })
+      resolve(result)
+    }
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      if (settled) return
+      if (totalBytes + chunk.length > MAX_RG_STDOUT_BYTES) {
+        const remaining = MAX_RG_STDOUT_BYTES - totalBytes
+        if (remaining > 0) {
+          lineBuffer += decoder.write(chunk.subarray(0, remaining))
+          totalBytes += remaining
+        }
+        capExceeded = true
+        killChild()
+      } else {
+        totalBytes += chunk.length
+        lineBuffer += decoder.write(chunk)
+      }
+      let newlineIndex = lineBuffer.indexOf('\n')
+      while (newlineIndex !== -1) {
+        const line = lineBuffer.slice(0, newlineIndex)
+        lineBuffer = lineBuffer.slice(newlineIndex + 1)
+        handleLine(line)
+        if (hitLimit) break
+        newlineIndex = lineBuffer.indexOf('\n')
+      }
+    })
+    child.stderr?.resume()
+
+    child.on('close', (code: number | null) => {
+      if (settled) return
+      try {
+        lineBuffer += decoder.end()
+        if (lineBuffer.trim()) handleLine(lineBuffer.trim())
+      } catch {
+        /* ignore incomplete trailing JSON */
+      }
+      const searchTruncated = timedOut || capExceeded
+      if (timedOut || capExceeded || hitLimit) {
+        finish({
+          ok: true,
+          results: matches,
+          searchTruncated
+        })
         return
       }
       if (code !== 0 && code !== 1) {
-        resolve({ ok: false, results: [] })
+        finish({ ok: false, results: [] })
         return
       }
-
-      const lines = stdoutData.split('\n')
-      const matches: GrepMatch[] = []
-      let currentFile = ''
-      const contextBuf: { line: number; text: string }[] = []
-
-      for (const line of lines) {
-        if (!line.trim() || matches.length >= options.limit) continue
-        try {
-          const parsed = JSON.parse(line)
-          if (parsed.type === 'begin') {
-            currentFile = (parsed.data?.path?.text || '')
-              .replace(/^\.[/\\]?/, '')
-              .replace(/\\/g, '/')
-            contextBuf.length = 0
-          } else if (parsed.type === 'context') {
-            const num = parsed.data?.line_number || 0
-            const text = (parsed.data?.lines?.text || '').replace(/\r?\n$/, '').trim()
-            contextBuf.push({ line: num, text })
-            if (contextBuf.length > 20) contextBuf.shift()
-
-            if (matches.length > 0 && options.contextLines && options.contextLines > 0) {
-              const last = matches[matches.length - 1]
-              if (last.file === (currentFile || path.basename(canonicalPath)) && num > last.line && num <= last.line + options.contextLines) {
-                last.after = last.after || []
-                last.after.push(text)
-              }
-            }
-          } else if (parsed.type === 'match') {
-            const num = parsed.data?.line_number || 0
-            const text = (parsed.data?.lines?.text || '').replace(/\r?\n$/, '').trim()
-            const before = (options.contextLines && options.contextLines > 0)
-              ? contextBuf.filter((c) => c.line < num && c.line >= num - options.contextLines).map((c) => c.text)
-              : undefined
-
-            const entry: GrepMatch = {
-              file: currentFile || path.basename(canonicalPath),
-              line: num,
-              content: text
-            }
-            if (before && before.length > 0) entry.before = before
-            matches.push(entry)
-          } else if (parsed.type === 'end') {
-            if (matches.length > 0 && options.contextLines && options.contextLines > 0) {
-              const last = matches[matches.length - 1]
-              const matchFile = currentFile || path.basename(canonicalPath)
-              if (last.file === matchFile && (!last.after || last.after.length === 0)) {
-                try {
-                  const targetFilePath = isFile ? canonicalPath : path.join(cwd, currentFile)
-                  const stat = fs.statSync(targetFilePath)
-                  if (stat.size > 0) {
-                    const buf = Buffer.alloc(1)
-                    const fd = fs.openSync(targetFilePath, 'r')
-                    fs.readSync(fd, buf, 0, 1, stat.size - 1)
-                    fs.closeSync(fd)
-                    if (buf[0] === 10) {
-                      last.after = ['']
-                    }
-                  }
-                } catch {}
-              }
-            }
-            contextBuf.length = 0
-          }
-
-        } catch {}
-      }
-
-      resolve({ ok: true, results: matches })
+      finish({ ok: true, results: matches, searchTruncated: false })
     })
 
     child.on('error', () => {
-      clearTimeout(timer)
-      resolve({ ok: false, results: [] })
+      finish({ ok: false, results: [] })
     })
   })
 }
@@ -383,30 +616,85 @@ async function executeCodeGrep(
   stateManager: CodeStateManager,
   context?: ToolContext
 ): Promise<any> {
-  const query = String(args.query || '').trim()
-  if (!query) {
+  if (args.query === undefined || args.query === null) {
     return { ok: false, error: 'Parâmetro obrigatório ausente: query.' }
   }
-  const searchPath = String(args.path || '.').trim() || '.'
-  const limit =
-    typeof args.limit === 'number' && args.limit > 0
-      ? Math.min(args.limit, MAX_GREP_LIMIT)
-      : DEFAULT_GREP_LIMIT
-  const isRegex = Boolean(args.isRegex)
-  const caseSensitive = Boolean(args.caseSensitive)
-  const include = String(args.include || '').trim()
-  const contextLines =
-    typeof args.context === 'number' && args.context > 0
-      ? Math.min(Math.floor(args.context), MAX_GREP_CONTEXT_LINES)
-      : 0
+  if (typeof args.query !== 'string') {
+    return { ok: false, error: 'Parâmetro query inválido: deve ser texto.' }
+  }
+  const query = args.query
+  if (!query.trim()) {
+    return { ok: false, error: 'Parâmetro obrigatório ausente: query.' }
+  }
+  if (args.path !== undefined && args.path !== null && typeof args.path !== 'string') {
+    return { ok: false, error: 'Parâmetro path inválido: deve ser texto.' }
+  }
+  const searchPath = typeof args.path === 'string' && args.path.trim() ? args.path.trim() : '.'
+  const limit = Math.min(
+    Math.floor(toPositiveNumber(args.limit, DEFAULT_GREP_LIMIT)),
+    MAX_GREP_LIMIT
+  )
+  const isRegex = toBooleanArg(args.isRegex, false)
+  const caseSensitive = toBooleanArg(args.caseSensitive, false)
+  if (args.include !== undefined && args.include !== null && typeof args.include !== 'string') {
+    return { ok: false, error: 'Parâmetro include inválido: deve ser texto.' }
+  }
+  const include = typeof args.include === 'string' ? args.include.trim() : ''
+  const contextLines = Math.min(
+    Math.floor(toPositiveNumber(args.context, 0)),
+    MAX_GREP_CONTEXT_LINES
+  )
+
+  const regexSource = isRegex ? query : query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  if (isRegex && query.length > MAX_REGEX_PATTERN_LENGTH) {
+    return {
+      ok: false,
+      error: `Expressão regular longa demais (${query.length} caracteres; limite ${MAX_REGEX_PATTERN_LENGTH}).`
+    }
+  }
+  let matcher: RegExp
+  try {
+    matcher = new RegExp(regexSource, caseSensitive ? '' : 'i')
+  } catch (err: any) {
+    return { ok: false, error: `Expressão regular inválida: ${err?.message || err}` }
+  }
+  if (isRegex && hasNestedQuantifierRisk(query)) {
+    return {
+      ok: false,
+      error:
+        'Expressão regular recusada: possível backtracking catastrófico (quantificadores aninhados). Simplifique o padrão.'
+    }
+  }
+
+  let includeFilter: GlobFilter | null = null
+  if (include) {
+    try {
+      includeFilter = createGlobFilter(include)
+    } catch (err: any) {
+      return { ok: false, error: `Filtro include inválido: ${err?.message || String(err)}` }
+    }
+  }
 
   const state = await stateManager.load()
+  const extraReadRoots = attachmentReadRoots(context)
   const perimeter = validatePerimeter(searchPath, state, args.project, context?.threadId, {
-    extraReadRoots: attachmentReadRoots(context)
+    extraReadRoots
   })
 
   if (!fs.existsSync(perimeter.canonicalPath)) {
     return { ok: false, error: `Diretório ou arquivo não encontrado: '${searchPath}'.` }
+  }
+
+  const rootStat = fs.statSync(perimeter.canonicalPath)
+  if (
+    rootStat.isFile() &&
+    isSensitiveFileName(path.basename(perimeter.canonicalPath)) &&
+    !isInsideAttachmentRoots(perimeter.canonicalPath, context)
+  ) {
+    return {
+      ok: false,
+      error: `Acesso negado: '${path.basename(perimeter.canonicalPath)}' é um arquivo sensível (credenciais/segredos) e não pode ser buscado por code_grep.`
+    }
   }
 
   // 1. Try native Ripgrep first (fastest, SIMD, respects .gitignore)
@@ -421,6 +709,8 @@ async function executeCodeGrep(
     })
 
     if (rgResult.ok) {
+      const hasMore = rgResult.results.length > limit || Boolean(rgResult.searchTruncated)
+      const results = rgResult.results.slice(0, limit)
       const projectFields = await projectInstructionsField(
         stateManager,
         state,
@@ -428,7 +718,7 @@ async function executeCodeGrep(
         context?.threadId
       )
       const regexHint =
-        rgResult.results.length === 0 && !isRegex && query.includes('|')
+        results.length === 0 && !isRegex && query.includes('|')
           ? {
               hint: "A busca foi literal e não encontrou nada. Se a intenção era 'A ou B', refaça com isRegex: true."
             }
@@ -446,100 +736,117 @@ async function executeCodeGrep(
           path: perimeter.canonicalPath,
           query,
           ...(include ? { include } : {}),
-          matchesCount: rgResult.results.length,
-          hasMore: rgResult.results.length >= limit || Boolean(rgResult.searchTruncated),
+          matchesCount: results.length,
+          hasMore,
           ...(rgResult.searchTruncated ? { truncated: true } : {}),
           ...regexHint,
           ...projectFields,
-          results: rgResult.results
+          results
         })
       }
     }
   }
 
-  // 2. Fallback to JavaScript search engine
-  let matcher: RegExp
-  try {
-    const source = isRegex ? query : query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-    matcher = new RegExp(source, caseSensitive ? '' : 'i')
-  } catch (err: any) {
-    return { ok: false, error: `Expressão regular inválida: ${err?.message || err}` }
+  // 2. Fallback to JavaScript search engine (same ignore/symlink/encoding contract)
+  const results: GrepMatch[] = []
+  const errors: string[] = []
+  let searchTruncated = false
+  let scannedFilesCount = 0
+  const searchStartTime = Date.now()
+  const deadline = searchStartTime + MAX_GREP_DURATION_MS
+  const recordError = (error: unknown, fullPath: string) => {
+    if (errors.length >= 20) return
+    const relative = path.relative(perimeter.canonicalPath, fullPath).split(path.sep).join('/')
+    errors.push(`${relative || '.'}: ${(error as any)?.message || String(error)}`)
   }
 
-  const includeFilter = include ? createGlobFilter(include) : null
-  const results: GrepMatch[] = []
-
-  const MAX_GREP_SCANNED_FILES = 1500
-  const MAX_GREP_DURATION_MS = 4000
-  let scannedFilesCount = 0
-  let searchTruncated = false
-  const searchStartTime = Date.now()
-
-
   const searchFile = (fullPath: string, relativePath: string): void => {
-    if (results.length >= limit || searchTruncated) return
-    if (scannedFilesCount >= MAX_GREP_SCANNED_FILES || Date.now() - searchStartTime > MAX_GREP_DURATION_MS) {
+    if (results.length >= limit + 1 || searchTruncated) return
+    if (scannedFilesCount >= MAX_GREP_SCANNED_FILES || Date.now() > deadline) {
       searchTruncated = true
       return
     }
     scannedFilesCount += 1
 
     const ext = path.extname(fullPath).toLowerCase()
-    if (BINARY_EXTENSIONS && BINARY_EXTENSIONS.has(ext)) return
+    if (BINARY_EXTENSIONS.has(ext)) return
 
+    let stat: any
     try {
-      const stat = fs.statSync(fullPath)
+      stat = fs.statSync(fullPath)
       if (!stat.isFile() || stat.size > MAX_GREP_FILE_BYTES) return
+    } catch (error) {
+      recordError(error, fullPath)
+      return
+    }
 
-      const content = fs.readFileSync(fullPath, 'utf-8')
-      const lines = content.split(/\r?\n/)
-      for (let i = 0; i < lines.length && results.length < limit; i += 1) {
-        if (!matcher.test(lines[i])) continue
-        const entry: GrepMatch = {
-          file: relativePath,
-          line: i + 1,
-          content: lines[i].trim()
-        }
-        if (contextLines > 0) {
-          entry.before = lines.slice(Math.max(0, i - contextLines), i).map((line) => line.trim())
-          entry.after = lines.slice(i + 1, i + 1 + contextLines).map((line) => line.trim())
-        }
-        results.push(entry)
+    let decoded: any
+    try {
+      decoded = decodeUtf8Strict(fs.readFileSync(fullPath))
+    } catch (error) {
+      recordError(error, fullPath)
+      return
+    }
+    if (!decoded.ok) return
+
+    const lines = (decoded.text as string).split(/\r?\n/)
+    for (let i = 0; i < lines.length; i += 1) {
+      if (results.length >= limit + 1) return
+      if ((i & 63) === 0 && Date.now() > deadline) {
+        searchTruncated = true
+        return
       }
-    } catch {
-      /* unreadable file stays out of the results */
+      const rawLine = lines[i]
+      const candidate = rawLine.length > MAX_GREP_LINE_LENGTH
+        ? rawLine.slice(0, MAX_GREP_LINE_LENGTH)
+        : rawLine
+      if (!matcher.test(candidate)) continue
+      const entry: GrepMatch = {
+        file: relativePath,
+        line: i + 1,
+        content: rawLine.trim()
+      }
+      if (contextLines > 0) {
+        entry.before = lines.slice(Math.max(0, i - contextLines), i).map((line) => line.trim())
+        entry.after = lines.slice(i + 1, i + 1 + contextLines).map((line) => line.trim())
+      }
+      results.push(entry)
     }
   }
 
-  const rootStat = fs.statSync(perimeter.canonicalPath)
   if (rootStat.isFile()) {
     // A file path searches just that file — a directory-only walk used to
     // return zero matches silently here.
-    searchFile(perimeter.canonicalPath, path.basename(perimeter.canonicalPath))
-  } else {
-    const walk = (dir: string): void => {
-      if (results.length >= limit || searchTruncated) return
-      for (const item of listDirectory(dir)) {
-        if (results.length >= limit || searchTruncated) break
-        const fullPath = path.join(dir, item.name)
-        if (item.isDirectory) {
-          if (!IGNORED_DIRS.has(item.name)) walk(fullPath)
-          continue
-        }
-        if (item.isSymlink) {
-          try {
-            if (!fs.statSync(fullPath).isFile()) continue
-          } catch {
-            continue
-          }
-        }
-        const relative = toPosixPath(path.relative(perimeter.canonicalPath, fullPath)) || item.name
-        if (includeFilter && !includeFilter.test(relative, item.name)) continue
-        searchFile(fullPath, relative)
-      }
+    const name = path.basename(perimeter.canonicalPath)
+    if (!includeFilter || includeFilter.test(name, name)) {
+      searchFile(perimeter.canonicalPath, name)
     }
-    walk(perimeter.canonicalPath)
+  } else {
+    walkProject({
+      root: perimeter.canonicalPath,
+      maxScanned: MAX_GREP_SCANNED_ENTRIES,
+      deadline,
+      includeDirectories: false,
+      followSymlinks: true,
+      allowedRoots: [perimeter.canonicalPath, ...extraReadRoots],
+      skipSensitive: true,
+      respectGitignore: true,
+      onEntry: (entry: any) => {
+        if (results.length >= limit + 1 || searchTruncated) return false
+        if (includeFilter && !includeFilter.test(entry.relativePath, entry.name)) return true
+        searchFile(entry.fullPath, entry.relativePath)
+        if (results.length >= limit + 1 || searchTruncated) return false
+        return true
+      },
+      onError: (error: unknown, fullPath: string) => recordError(error, fullPath),
+      onTruncated: () => {
+        searchTruncated = true
+      }
+    })
   }
+
+  const hasMore = results.length > limit || searchTruncated
+  const shown = results.slice(0, limit)
 
   const projectFields = await projectInstructionsField(
     stateManager,
@@ -550,7 +857,7 @@ async function executeCodeGrep(
   // `|`-style queries are the usual regex intent, but a literal search can
   // never match them; point the model at the fix instead of a silent zero.
   const regexHint =
-    results.length === 0 && !isRegex && query.includes('|')
+    shown.length === 0 && !isRegex && query.includes('|')
       ? {
           hint: "A busca foi literal e não encontrou nada. Se a intenção era 'A ou B', refaça com isRegex: true."
         }
@@ -568,17 +875,21 @@ async function executeCodeGrep(
       path: perimeter.canonicalPath,
       query,
       ...(include ? { include } : {}),
-      matchesCount: results.length,
-      hasMore: results.length >= limit || searchTruncated,
+      matchesCount: shown.length,
+      hasMore,
       ...(searchTruncated ? { truncated: true } : {}),
       ...regexHint,
+      ...(errors.length > 0 ? { errors: errors.slice(0, 10), errorCount: errors.length } : {}),
       ...projectFields,
-      results
+      results: shown
     })
   }
 }
 
 module.exports = {
   executeCodeGlob,
-  executeCodeGrep
+  executeCodeGrep,
+  resetRipgrepCache,
+  setRipgrepPathForTests,
+  createGlobFilter
 }

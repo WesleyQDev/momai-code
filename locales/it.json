@@ -1,0 +1,14 @@
+{
+  "name": "MomAI Code",
+  "description": "Strumenti di codice: terminale sicuro, lettura e modifica di file, progetti di lavoro e regole di terminale con approvazione dell'utente.",
+  "category": "developer",
+  "tags": [
+    "codice",
+    "terminale",
+    "bash",
+    "file",
+    "progetti",
+    "sviluppatore"
+  ],
+  "storage_description": "Progetti di lavoro, richieste di autorizzazione in sospeso, progetto attivo per conversazione e regole del terminale."
+}

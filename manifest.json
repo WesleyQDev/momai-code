@@ -2,26 +2,15 @@
   "id": "momai-code",
   "name": "MomAI Code",
   "version": "0.7.1",
-      "description": "Ferramentas de código: terminal seguro, leitura e edição de arquivos, projetos de trabalho e regras do terminal com aprovação do usuário.",
+  "description": "Ferramentas de código: terminal seguro, leitura e edição de arquivos, projetos de trabalho e regras do terminal com aprovação do usuário.",
   "category": "developer",
   "tags": [
-    "codigo",
+    "código",
     "terminal",
     "bash",
     "arquivos",
     "projetos",
-    "pastas",
-    "diretorios",
-    "downloads",
-    "documentos",
-    "desenvolvedor",
-    "analisar",
-    "otimizar",
-    "performance",
-    "desempenho",
-    "inspecionar",
-    "arquitetura",
-    "repositorio"
+    "desenvolvedor"
   ],
   "readme": {
     "pt-BR": "README.pt-BR.md",
@@ -34,7 +23,7 @@
   "locales": {
     "pt-BR": {
       "name": "MomAI Code",
-  "description": "Ferramentas de código: terminal seguro, leitura e edição de arquivos, projetos de trabalho e regras do terminal com aprovação do usuário.",
+      "description": "Ferramentas de código: terminal seguro, leitura e edição de arquivos, projetos de trabalho e regras do terminal com aprovação do usuário.",
       "category": "developer",
       "tags": [
         "código",
@@ -43,7 +32,8 @@
         "arquivos",
         "projetos",
         "desenvolvedor"
-      ]
+      ],
+      "storage_description": "Projetos de trabalho, pedidos pendentes de autorização, projeto ativo por conversa e regras do terminal."
     },
     "en-US": {
       "name": "MomAI Code",
@@ -56,7 +46,8 @@
         "files",
         "projects",
         "developer"
-      ]
+      ],
+      "storage_description": "Work projects, pending authorization requests, the active project per conversation, and terminal rules."
     },
     "es": {
       "name": "MomAI Code",
@@ -69,7 +60,8 @@
         "archivos",
         "proyectos",
         "desarrollador"
-      ]
+      ],
+      "storage_description": "Proyectos de trabajo, solicitudes pendientes de autorización, proyecto activo por conversación y reglas de terminal."
     },
     "fr": {
       "name": "MomAI Code",
@@ -82,7 +74,8 @@
         "fichiers",
         "projets",
         "développeur"
-      ]
+      ],
+      "storage_description": "Projets de travail, demandes d'autorisation en attente, projet actif par conversation et règles de terminal."
     },
     "de": {
       "name": "MomAI Code",
@@ -95,7 +88,8 @@
         "dateien",
         "projekte",
         "entwickler"
-      ]
+      ],
+      "storage_description": "Arbeitsprojekte, ausstehende Freigabeanfragen, das aktive Projekt pro Gespräch und Terminal-Regeln."
     },
     "it": {
       "name": "MomAI Code",
@@ -108,12 +102,12 @@
         "file",
         "progetti",
         "sviluppatore"
-      ]
+      ],
+      "storage_description": "Progetti di lavoro, richieste di autorizzazione in sospeso, progetto attivo per conversazione e regole del terminale."
     }
   },
   "author": "WesleyQDev",
   "app_icon": "app.png",
-  "icon": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><polyline points=\"16 18 22 12 16 6\"/><polyline points=\"8 6 2 12 8 18\"/></svg>",
   "sidebar_icon": "icon.png",
   "sidebar_icon_essential": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><polyline points=\"16 18 22 12 16 6\"/><polyline points=\"8 6 2 12 8 18\"/></svg>",
   "momai_compat": ">=1.23.0",
@@ -224,13 +218,18 @@
     },
     {
       "name": "code_process",
+      "permission": "allow",
       "description": "Gerencia comandos de terminal em segundo plano: lista os que estão rodando, mostra o final da saída e encerra o processo. Não use para rodar comando; para isso use code_bash com background=true.",
       "parameters": {
         "type": "object",
         "properties": {
           "action": {
             "type": "string",
-            "enum": ["list", "output", "stop"],
+            "enum": [
+              "list",
+              "output",
+              "stop"
+            ],
             "description": "list = processos rodando nesta conversa; output = final da saída de um processo; stop = encerra o processo e seus filhos."
           },
           "threadId": {
@@ -250,11 +249,14 @@
             "description": "Em output, quantos bytes do final ler (padrão 65536)."
           }
         },
-        "required": ["action"]
+        "required": [
+          "action"
+        ]
       }
     },
     {
       "name": "code_command_policy",
+      "permission": "allow",
       "description": "Hook interno de política: avalia o comando de code_bash contra as regras do terminal para o app decidir se pausa e pede autorização ao usuário. O host chama esta ferramenta automaticamente; não use diretamente.",
       "parameters": {
         "type": "object",
@@ -267,11 +269,16 @@
             "type": "object",
             "description": "Argumentos da chamada avaliada."
           }
-        }
+        },
+        "required": [
+          "tool",
+          "args"
+        ]
       }
     },
     {
       "name": "code_read",
+      "permission": "allow",
       "description": "Lê o conteúdo de um arquivo com linhas numeradas (1-indexed). Retorna até 800 linhas por padrão (mín 300, máx 2000). Arquivos de até ~800 linhas: leia inteiros numa chamada só, sem offset. Leituras independentes (vários arquivos) devem ir juntas na mesma rodada.",
       "parameters": {
         "type": "object",
@@ -300,6 +307,7 @@
     },
     {
       "name": "code_write",
+      "permission": "allow",
       "description": "Cria ou substitui o conteúdo completo de um arquivo dentro do perímetro autorizado.",
       "parameters": {
         "type": "object",
@@ -325,6 +333,7 @@
     },
     {
       "name": "code_edit",
+      "permission": "allow",
       "description": "Edita arquivo substituindo trecho exato de texto (target) por outro (replacement) ou múltiplos blocos atômicos via chunks.",
       "parameters": {
         "type": "object",
@@ -351,11 +360,20 @@
             "items": {
               "type": "object",
               "properties": {
-                "target": { "type": "string" },
-                "replacement": { "type": "string" },
-                "replaceAll": { "type": "boolean" }
+                "target": {
+                  "type": "string"
+                },
+                "replacement": {
+                  "type": "string"
+                },
+                "replaceAll": {
+                  "type": "boolean"
+                }
               },
-              "required": ["target", "replacement"]
+              "required": [
+                "target",
+                "replacement"
+              ]
             }
           },
           "project": {
@@ -365,11 +383,25 @@
         },
         "required": [
           "path"
+        ],
+        "anyOf": [
+          {
+            "required": [
+              "target",
+              "replacement"
+            ]
+          },
+          {
+            "required": [
+              "chunks"
+            ]
+          }
         ]
       }
     },
     {
       "name": "code_list",
+      "permission": "allow",
       "description": "Lista arquivos e diretórios respeitando o perímetro de acesso.",
       "parameters": {
         "type": "object",
@@ -395,6 +427,7 @@
     },
     {
       "name": "code_attach",
+      "permission": "allow",
       "description": "Copia um arquivo anexado na conversa (imagem ou documento) para dentro do projeto autorizado. Use quando o usuário pedir para adicionar, salvar ou colocar um anexo no projeto. O caminho da cópia de trabalho do anexo aparece no prompt do usuário como '[Cópia em disco: ...]' ou '[Imagem anexada em disco: ... — cópia de trabalho: ...]'; passe esse caminho ou o nome do arquivo em 'attachment'.",
       "parameters": {
         "type": "object",
@@ -427,6 +460,7 @@
     },
     {
       "name": "code_projects",
+      "permission": "allow",
       "description": "Lista 'Sem projeto (Home)' e os projetos autorizados, indicando qual está ativo na conversa atual.",
       "parameters": {
         "type": "object",
@@ -435,14 +469,21 @@
     },
     {
       "name": "code_chat_context",
+      "permission": "allow",
       "description": "Hook interno de prompt: retorna o projeto ativo selecionado para esta conversa e suas convenções.",
       "parameters": {
         "type": "object",
-        "properties": {}
+        "properties": {
+          "threadId": {
+            "type": "string",
+            "description": "Identificador da conversa (fallback quando o host não o fornece no contexto)."
+          }
+        }
       }
     },
     {
       "name": "code_project_use",
+      "permission": "allow",
       "description": "Define qual projeto autorizado será o ativo para a conversa atual e limita as ferramentas à pasta dele ('home' volta ao acesso geral). Só alterna entre projetos já liberados. Ao ativar um projeto, carrega o AGENTS.md do repositório no contexto, quando existir.",
       "parameters": {
         "type": "object",
@@ -459,6 +500,7 @@
     },
     {
       "name": "code_project_request",
+      "permission": "allow",
       "description": "Adiciona uma pasta como projeto. Pastas dentro da Home (ou de um projeto já autorizado) são registradas direto, sem card; caminhos fora da área autorizada exigem confirmação no card. Use code_project_use depois para ativar o projeto e limitar a conversa a ele.",
       "parameters": {
         "type": "object",
@@ -479,6 +521,7 @@
     },
     {
       "name": "code_glob",
+      "permission": "allow",
       "description": "Busca arquivos por padrão glob dentro do perímetro autorizado, ignorando pastas de dependências. Suporta '*' (um segmento), '**' (qualquer profundidade) e chaves de alternativa.",
       "parameters": {
         "type": "object",
@@ -499,11 +542,15 @@
             "type": "number",
             "description": "Quantidade máxima de arquivos retornados (padrão 50, máx 200)."
           }
-        }
+        },
+        "required": [
+          "pattern"
+        ]
       }
     },
     {
       "name": "code_grep",
+      "permission": "allow",
       "description": "Busca conteúdo textual ou expressão regular recursivamente em arquivos do perímetro autorizado. Aceita um diretório ou um arquivo específico e um filtro 'include' de caminho (ex: 'src/**/*.ts').",
       "parameters": {
         "type": "object",
@@ -548,6 +595,7 @@
     },
     {
       "name": "code_rollback",
+      "permission": "allow",
       "description": "Hook interno de reversão: desfaz alterações de código e restaura arquivos editados até a bolha/checkpoint indicado.",
       "parameters": {
         "type": "object",
@@ -566,6 +614,46 @@
           }
         }
       }
+    },
+    {
+      "name": "code_changes",
+      "description": "Internal UI command (code_changes).",
+      "parameters": {
+        "type": "object",
+        "properties": {}
+      },
+      "permission": "allow",
+      "uiOnly": true
+    },
+    {
+      "name": "code_project_cancel",
+      "description": "Internal UI command (code_project_cancel).",
+      "parameters": {
+        "type": "object",
+        "properties": {}
+      },
+      "permission": "allow",
+      "uiOnly": true
+    },
+    {
+      "name": "code_project_confirm",
+      "description": "Internal UI command (code_project_confirm).",
+      "parameters": {
+        "type": "object",
+        "properties": {}
+      },
+      "permission": "allow",
+      "uiOnly": true
+    },
+    {
+      "name": "code_settings",
+      "description": "Internal UI command (code_settings).",
+      "parameters": {
+        "type": "object",
+        "properties": {}
+      },
+      "permission": "allow",
+      "uiOnly": true
     }
   ]
 }

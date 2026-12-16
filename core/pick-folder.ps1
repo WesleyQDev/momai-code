@@ -1,8 +1,12 @@
-# scripts/pick-folder.ps1
+# core/pick-folder.ps1
 # Modern Windows IFileOpenDialog with FOS_PICKFOLDERS (native Windows File Explorer "Selecionar Pasta")
 param(
     [string]$Title = "Selecionar Pasta do Projeto - MomAI Code"
 )
+
+if ([string]::IsNullOrWhiteSpace($Title)) {
+    $Title = "Selecionar Pasta do Projeto - MomAI Code"
+}
 
 $code = @'
 using System;
@@ -85,6 +89,23 @@ try {
     $dialog.FileName = "Selecionar Pasta"
     $dialog.Title = $Title
     if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
-        [System.IO.Path]::GetDirectoryName($dialog.FileName)
+        $selected = $dialog.FileName
+        if (-not [string]::IsNullOrWhiteSpace($selected)) {
+            $isDirectory = $false
+            try {
+                $isDirectory = Test-Path -LiteralPath $selected -PathType Container
+            } catch {
+                $isDirectory = $false
+            }
+            if ($isDirectory) {
+                # The user typed/selected a directory itself: return it, not its parent.
+                Write-Output $selected
+            } else {
+                $parent = [System.IO.Path]::GetDirectoryName($selected)
+                if ($parent) {
+                    Write-Output $parent
+                }
+            }
+        }
     }
 }

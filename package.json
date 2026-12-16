@@ -4,12 +4,17 @@
   "private": true,
   "description": "MomAI Code: terminal and file tools with project workspaces and ordered terminal rules.",
   "type": "commonjs",
+  "engines": {
+    "node": "^20.0.0 || ^22.0.0 || >=24.0.0"
+  },
+  "packageManager": "pnpm@10.28.1",
   "scripts": {
     "build": "node build.mjs",
     "watch": "node build.mjs --watch",
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.ui.json",
     "package": "node ../package-extension.mjs",
-    "test": "vitest run"
+    "test": "vitest run",
+    "test:coverage": "vitest run --coverage"
   },
   "devDependencies": {
     "@types/node": "^22.10.2",

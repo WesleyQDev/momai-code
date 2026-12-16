@@ -4,11 +4,17 @@
  * The counts are intentionally cheap (common prefix/suffix plus an LCS on the
  * remaining window) because every edit reports them. The unified diff is only
  * built on demand for a file the user asked to review.
+ *
+ * Contract for line splitting: lines keep their terminator (`\n`, or `\r\n`
+ * when the file uses CRLF). This makes changes in line endings and final
+ * newline visible instead of normalizing them away.
  */
 
 interface ChangeCount {
   added: number
   removed: number
+  /** True when the LCS was skipped because the changed window exceeded the DP cap. */
+  approximate?: boolean
 }
 
 interface UnifiedDiffResult {
@@ -17,6 +23,7 @@ interface UnifiedDiffResult {
   removed: number
   tooLarge: boolean
   truncated: boolean
+  approximate?: boolean
 }
 
 type DiffOpType = 'same' | 'add' | 'del'
@@ -30,14 +37,36 @@ interface DiffOp {
 const MAX_DP_CELLS = 2_000_000
 /** Review payload cap: enough for a normal file, never a whole generated bundle. */
 const MAX_DIFF_CHARS = 120_000
+/** Individual lines are truncated with a marker so one minified line cannot fill the payload. */
+const MAX_DIFF_LINE_CHARS = 2_000
 const CONTEXT_LINES = 3
+const LINE_TRUNCATED_MARKER = ' … [linha truncada]'
+const NO_NEWLINE_MARKER = '\\ No newline at end of file'
 
+/** Splits text into lines keeping line terminators attached to each line. */
 function splitLines(text: string): string[] {
-  const normalized = String(text || '').replace(/\r\n/g, '\n')
-  if (normalized === '') return []
-  const lines = normalized.split('\n')
-  if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop()
+  const value = String(text ?? '')
+  if (value === '') return []
+  const lines: string[] = []
+  let start = 0
+  for (let i = 0; i < value.length; i++) {
+    if (value[i] === '\n') {
+      lines.push(value.slice(start, i + 1))
+      start = i + 1
+    }
+  }
+  if (start < value.length) {
+    lines.push(value.slice(start))
+  }
   return lines
+}
+
+function lineContent(line: string): string {
+  return line.replace(/\r?\n$/, '')
+}
+
+function hasNewlineTerminator(line: string): boolean {
+  return line.endsWith('\n')
 }
 
 interface CommonWindow {
@@ -73,7 +102,9 @@ function countChangedLines(before: string, after: string): ChangeCount {
   if (cols <= 0) return { added: 0, removed: rows }
 
   if (rows * cols > MAX_DP_CELLS) {
-    return { added: cols, removed: rows }
+    // Fallback approximation: every line in the changed window counts as
+    // replaced. The flag lets callers surface that the count is approximate.
+    return { added: cols, removed: rows, approximate: true }
   }
 
   let previous = new Uint32Array(cols + 1)
@@ -145,7 +176,14 @@ function buildUnifiedDiff(before: string, after: string): UnifiedDiffResult {
   const middleB = b.slice(prefix, endB + 1)
 
   if (middleA.length * middleB.length > MAX_DP_CELLS) {
-    return { diff: '', added: counts.added, removed: counts.removed, tooLarge: true, truncated: false }
+    return {
+      diff: '',
+      added: counts.added,
+      removed: counts.removed,
+      tooLarge: true,
+      truncated: false,
+      approximate: counts.approximate === true
+    }
   }
 
   // Equal prefix/suffix lines stay outside the DP; a large file with a local
@@ -164,7 +202,14 @@ function buildUnifiedDiff(before: string, after: string): UnifiedDiffResult {
     if (ops[index].type !== 'same') changed.push(index)
   }
   if (changed.length === 0) {
-    return { diff: '', added: 0, removed: 0, tooLarge: false, truncated: false }
+    return {
+      diff: '',
+      added: 0,
+      removed: 0,
+      tooLarge: false,
+      truncated: false,
+      approximate: false
+    }
   }
 
   // Position before each op, so a hunk can report 1-based start lines.
@@ -196,24 +241,44 @@ function buildUnifiedDiff(before: string, after: string): UnifiedDiffResult {
   const out: string[] = []
   let size = 0
   let truncated = false
-  for (const [start, end] of ranges) {
+
+  const pushBounded = (line: string): boolean => {
+    const needed = line.length + (out.length > 0 ? 1 : 0)
+    if (size + needed > MAX_DIFF_CHARS) {
+      truncated = true
+      return false
+    }
+    out.push(line)
+    size += needed
+    return true
+  }
+
+  const formatDiffLine = (prefixText: string, rawLine: string): { line: string; lineWasTruncated: boolean } => {
+    let content = lineContent(rawLine)
+    let lineWasTruncated = false
+    if (content.length > MAX_DIFF_LINE_CHARS) {
+      content = `${content.slice(0, MAX_DIFF_LINE_CHARS)}${LINE_TRUNCATED_MARKER}`
+      lineWasTruncated = true
+    }
+    return { line: `${prefixText}${content}`, lineWasTruncated }
+  }
+
+  outer: for (const [start, end] of ranges) {
     const oldCount = oldBefore[end] - oldBefore[start]
     const newCount = newBefore[end] - newBefore[start]
     const oldStart = oldCount === 0 ? oldBefore[start] : oldBefore[start] + 1
     const newStart = newCount === 0 ? newBefore[start] : newBefore[start] + 1
-    out.push(`@@ -${oldStart},${oldCount} +${newStart},${newCount} @@`)
+    if (!pushBounded(`@@ -${oldStart},${oldCount} +${newStart},${newCount} @@`)) break
     for (let index = start; index < end; index++) {
       const op = ops[index]
-      const prefix = op.type === 'add' ? '+' : op.type === 'del' ? '-' : ' '
-      const line = `${prefix}${op.text}`
-      out.push(line)
-      size += line.length + 1
-      if (size > MAX_DIFF_CHARS) {
-        truncated = true
-        break
+      const prefixText = op.type === 'add' ? '+' : op.type === 'del' ? '-' : ' '
+      const { line, lineWasTruncated } = formatDiffLine(prefixText, op.text)
+      if (lineWasTruncated) truncated = true
+      if (!pushBounded(line)) break outer
+      if (op.type !== 'same' && !hasNewlineTerminator(op.text)) {
+        if (!pushBounded(NO_NEWLINE_MARKER)) break outer
       }
     }
-    if (truncated) break
   }
 
   return {
@@ -221,12 +286,15 @@ function buildUnifiedDiff(before: string, after: string): UnifiedDiffResult {
     added: counts.added,
     removed: counts.removed,
     tooLarge: false,
-    truncated
+    truncated,
+    approximate: counts.approximate === true
   }
 }
 
 module.exports = {
   splitLines,
   countChangedLines,
-  buildUnifiedDiff
+  buildUnifiedDiff,
+  MAX_DIFF_CHARS,
+  MAX_DIFF_LINE_CHARS
 }

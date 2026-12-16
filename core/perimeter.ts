@@ -1,43 +1,133 @@
 const path = require('node:path')
 const os = require('node:os')
 const fs = require('node:fs')
-import type { MomAiCodeStorageState, ProjectDefinition } from './types.ts'
+import type { Stats } from 'node:fs'
+import type { MomAiCodeStorageState } from './types.ts'
 
 export interface ResolvedRoot {
   id: string
   name: string
   path: string
+  canonicalPath: string
   isHome: boolean
 }
 
+const RESERVED_PROJECT_NAMES = new Set(['home', 'sem projeto', 'sem projeto (home)'])
+
+function isReservedProjectName(name: string): boolean {
+  return RESERVED_PROJECT_NAMES.has(String(name || '').trim().toLowerCase())
+}
+
+function expandTilde(input: string): string {
+  if (input === '~') return os.homedir()
+  if (input.startsWith('~/') || input.startsWith('~\\')) {
+    return path.join(os.homedir(), input.slice(2))
+  }
+  if (input.startsWith('~')) {
+    throw new Error(`Caminho inválido: atalho de usuário '${input}' não é suportado com segurança.`)
+  }
+  return input
+}
+
 function normalizePath(p: string): string {
-  let resolved = path.resolve(p)
-  // On Windows, uppercase drive letter for consistent comparison
-  if (process.platform === 'win32' && /^[a-zA-Z]:/.test(resolved)) {
-    resolved = resolved[0].toUpperCase() + resolved.slice(1)
+  if (typeof p !== 'string') {
+    throw new Error('Caminho inválido.')
+  }
+  if (p.includes('\0')) {
+    throw new Error('Caminho inválido: caractere nulo.')
+  }
+
+  let input = expandTilde(p)
+  if (process.platform === 'win32') {
+    // Strip Win32 namespace prefixes (`\\?\`, `\\.\`) before normalizing.
+    if (/^[\\/]{2}\?[\\/]UNC[\\/]/i.test(input)) {
+      input = '\\\\' + input.replace(/^[\\/]{2}\?[\\/]UNC[\\/]/i, '')
+    } else if (/^[\\/]{2}[?.][\\/]/.test(input)) {
+      input = input.replace(/^[\\/]{2}[?.][\\/]/, '')
+    }
+  }
+
+  let resolved = path.resolve(input)
+  if (process.platform === 'win32') {
+    if (/^[a-zA-Z]:/.test(resolved)) {
+      resolved = resolved[0].toUpperCase() + resolved.slice(1)
+    }
+    // A colon outside the drive prefix is an NTFS alternate data stream.
+    const afterDrive = /^[a-zA-Z]:/.test(resolved) ? resolved.slice(2) : resolved
+    if (afterDrive.includes(':')) {
+      throw new Error(`Caminho inválido: '${p}' contém ':' (ADS não permitido).`)
+    }
+    const root = path.parse(resolved).root
+    const remainder = resolved.slice(root.length)
+    for (const segment of remainder.split(/[\\/]+/)) {
+      if (!segment) continue
+      if (/[. ]$/.test(segment)) {
+        throw new Error(`Caminho inválido: '${p}' tem segmento terminado em ponto ou espaço.`)
+      }
+    }
   }
   return resolved
 }
 
-function getHomeRoot(): ResolvedRoot {
-  const homePath = normalizePath(os.homedir())
-  return {
-    id: 'home',
-    name: 'Sem projeto (Home)',
-    path: homePath,
-    isHome: true
+function realpathNormalized(abs: string): string {
+  const real =
+    typeof fs.realpathSync.native === 'function' ? fs.realpathSync.native(abs) : fs.realpathSync(abs)
+  return normalizePath(real)
+}
+
+function lstatExisting(target: string): Stats | null {
+  try {
+    return fs.lstatSync(target) as Stats
+  } catch (err: unknown) {
+    const code =
+      err && typeof err === 'object' && 'code' in err
+        ? String((err as { code?: unknown }).code || '')
+        : ''
+    if (code === 'ENOENT' || code === 'ENOTDIR') return null
+    throw new Error(`Não foi possível verificar o caminho '${target}' com segurança.`)
   }
+}
+
+function canonicalizeRootOrNull(root: ResolvedRoot): string | null {
+  try {
+    return resolveCanonicalPath(root.path)
+  } catch {
+    return null
+  }
+}
+
+function makeRoot(id: string, name: string, rawPath: string, isHome: boolean): ResolvedRoot {
+  const lexical = normalizePath(rawPath)
+  let canonicalPath = lexical
+  try {
+    canonicalPath = resolveCanonicalPath(lexical)
+  } catch {
+    canonicalPath = lexical
+  }
+  return {
+    id,
+    name,
+    path: lexical,
+    canonicalPath,
+    isHome
+  }
+}
+
+function getHomeRoot(): ResolvedRoot {
+  return makeRoot('home', 'Sem projeto (Home)', os.homedir(), true)
 }
 
 function getAllAllowedRoots(state: MomAiCodeStorageState): ResolvedRoot[] {
   const roots: ResolvedRoot[] = []
-  for (const proj of state.projects || []) {
-    roots.push({
-      id: proj.id,
-      name: proj.name,
-      path: normalizePath(proj.path),
-      isHome: false
-    })
+  const projects = state && Array.isArray(state.projects) ? state.projects : []
+  for (const proj of projects) {
+    if (!proj || typeof proj !== 'object') continue
+    if (typeof proj.id !== 'string' || typeof proj.path !== 'string' || !proj.path.trim()) continue
+    try {
+      roots.push(makeRoot(proj.id, String(proj.name || proj.id), proj.path, false))
+    } catch {
+      continue
+    }
   }
   // Sort projects by path length descending (most specific first)
   roots.sort((a, b) => b.path.length - a.path.length)
@@ -52,40 +142,50 @@ function resolveTargetRoot(
   projectArg?: string,
   threadId?: string
 ): ResolvedRoot {
-  const allRoots = getAllAllowedRoots(state)
+  const projects = state && Array.isArray(state.projects) ? state.projects : []
 
   // Explicit project argument
   if (typeof projectArg === 'string' && projectArg.trim().length > 0) {
     const query = projectArg.trim().toLowerCase()
-    if (query === 'home' || query === 'sem projeto' || query === 'sem projeto (home)') {
+    if (RESERVED_PROJECT_NAMES.has(query)) {
       return getHomeRoot()
     }
-    const match = (state.projects || []).find((p) => p.name.toLowerCase() === query)
+    const matches = projects.filter(
+      (p) => p && typeof p.name === 'string' && p.name.trim().toLowerCase() === query
+    )
+    if (matches.length > 1) {
+      throw new Error(
+        `Nome de projeto ambíguo: '${projectArg}'. Renomeie um dos projetos para continuar.`
+      )
+    }
+    const match = matches[0]
     if (!match) {
-      const validNames = ['home', ...(state.projects || []).map((p) => `"${p.name}"`)]
+      const validNames = ['home', ...projects.map((p) => `"${p?.name || ''}"`)]
       throw new Error(
         `Projeto '${projectArg}' não encontrado entre os projetos autorizados. Projetos disponíveis: ${validNames.join(', ')}.`
       )
     }
-    return {
-      id: match.id,
-      name: match.name,
-      path: normalizePath(match.path),
-      isHome: false
-    }
+    return makeRoot(match.id, match.name, match.path, false)
   }
 
-  // Active project for this chat thread
-  if (threadId && state.activeProjects && state.activeProjects[threadId]) {
+  // Active project for this chat thread. A dangling reference fails closed
+  // instead of silently falling back to Home and the union of every project.
+  if (
+    threadId &&
+    state &&
+    state.activeProjects &&
+    Object.prototype.hasOwnProperty.call(state.activeProjects, threadId)
+  ) {
     const activeId = state.activeProjects[threadId]
-    const match = (state.projects || []).find((p) => p.id === activeId)
-    if (match) {
-      return {
-        id: match.id,
-        name: match.name,
-        path: normalizePath(match.path),
-        isHome: false
+    if (typeof activeId === 'string' && activeId.trim().length > 0) {
+      const match = projects.find((p) => p && p.id === activeId)
+      if (!match) {
+        throw new Error(
+          `O projeto ativo desta conversa (id '${activeId}') não existe mais. ` +
+            "Ative um projeto válido com code_project_use ou use o modo 'home' explicitamente."
+        )
       }
+      return makeRoot(match.id, match.name, match.path, false)
     }
   }
 
@@ -103,7 +203,7 @@ function resolveTargetRoot(
  */
 function resolveCommandRoot(
   state: MomAiCodeStorageState,
-  args: Record<string, any> | undefined,
+  args: Record<string, unknown> | undefined,
   threadId?: string
 ): ResolvedRoot {
   const projectArg =
@@ -122,43 +222,69 @@ function isInsideOrEqual(targetPath: string, parentPath: string): boolean {
     const lowerTarget = normalizedTarget.toLowerCase()
     const lowerParent = normalizedParent.toLowerCase()
     if (lowerTarget === lowerParent) return true
-    return lowerTarget.startsWith(lowerParent.endsWith(path.sep) ? lowerParent : lowerParent + path.sep)
+    return lowerTarget.startsWith(
+      lowerParent.endsWith(path.sep) ? lowerParent : lowerParent + path.sep
+    )
   }
 
   if (normalizedTarget === normalizedParent) return true
-  return normalizedTarget.startsWith(normalizedParent.endsWith(path.sep) ? normalizedParent : normalizedParent + path.sep)
+  return normalizedTarget.startsWith(
+    normalizedParent.endsWith(path.sep) ? normalizedParent : normalizedParent + path.sep
+  )
 }
 
 /**
  * Resolves the real, canonical path to prevent symlink traversal and escapes.
- * If the leaf file does not exist yet, resolves the deepest existing ancestor.
+ * If the leaf does not exist yet, resolves the deepest existing ancestor.
+ * Fails closed when checking or resolving an existing path is not possible
+ * (dangling symlink, permission error, invalid path).
  */
 function resolveCanonicalPath(targetPath: string): string {
   const abs = normalizePath(targetPath)
-  try {
-    if (fs.existsSync(abs)) {
-      return normalizePath(fs.realpathSync.native ? fs.realpathSync.native(abs) : fs.realpathSync(abs))
+  const existing = lstatExisting(abs)
+  if (existing) {
+    try {
+      return realpathNormalized(abs)
+    } catch {
+      throw new Error(
+        `Não foi possível resolver o caminho '${targetPath}' com segurança (link inválido ou inacessível).`
+      )
     }
-  } catch {}
+  }
 
-  // Find existing ancestor
+  // Find the deepest existing ancestor using lstat so dangling links are
+  // detected instead of being treated as a regular segment.
   let current = abs
   const segments: string[] = []
-  while (!fs.existsSync(current)) {
+  let foundAncestor = false
+  while (true) {
     const parent = path.dirname(current)
     if (parent === current) break
     segments.unshift(path.basename(current))
     current = parent
+    if (lstatExisting(current)) {
+      foundAncestor = true
+      break
+    }
+  }
+  if (!foundAncestor) {
+    if (!lstatExisting(current)) {
+      throw new Error(`Não foi possível resolver o ancestral de '${targetPath}' com segurança.`)
+    }
   }
 
-  let canonicalParent = current
+  let canonicalParent: string
   try {
-    if (fs.existsSync(current)) {
-      canonicalParent = normalizePath(fs.realpathSync.native ? fs.realpathSync.native(current) : fs.realpathSync(current))
-    }
-  } catch {}
+    canonicalParent = realpathNormalized(current)
+  } catch {
+    throw new Error(
+      `Não foi possível resolver o ancestral '${current}' de '${targetPath}' com segurança.`
+    )
+  }
 
-  return segments.length > 0 ? normalizePath(path.join(canonicalParent, ...segments)) : canonicalParent
+  return segments.length > 0
+    ? normalizePath(path.join(canonicalParent, ...segments))
+    : canonicalParent
 }
 
 export interface PerimeterCheckResult {
@@ -176,6 +302,28 @@ export interface PerimeterOptions {
    * tools never do, so attachments stay read-only for the extension.
    */
   extraReadRoots?: string[]
+}
+
+/**
+ * Canonical roots authorized for a command evaluated in `baseRoot`'s scope.
+ * Home mode keeps the union of Home and the authorized projects; a project
+ * scope is limited to that project root.
+ */
+function getCommandAllowedRoots(
+  state: MomAiCodeStorageState,
+  baseRoot?: ResolvedRoot
+): string[] {
+  const root = baseRoot || getHomeRoot()
+  const roots = root.isHome ? getAllAllowedRoots(state) : [root]
+  const paths: string[] = []
+  for (const candidate of roots) {
+    try {
+      paths.push(resolveCanonicalPath(candidate.path))
+    } catch {
+      // Fail closed: an unresolvable root is simply not authorized.
+    }
+  }
+  return paths
 }
 
 /**
@@ -197,27 +345,45 @@ function validatePerimeter(
   threadId?: string,
   options?: PerimeterOptions
 ): PerimeterCheckResult {
+  if (typeof inputPath !== 'string') {
+    throw new Error('Caminho inválido.')
+  }
   const baseRoot = resolveTargetRoot(state, projectArg, threadId)
-  const resolvedPath = path.isAbsolute(inputPath)
-    ? normalizePath(inputPath)
-    : normalizePath(path.resolve(baseRoot.path, inputPath))
+  const expandedInput = expandTilde(inputPath)
+  const resolvedPath = path.isAbsolute(expandedInput)
+    ? normalizePath(expandedInput)
+    : normalizePath(path.resolve(baseRoot.path, expandedInput))
 
   const canonical = resolveCanonicalPath(resolvedPath)
   const baseRoots = baseRoot.isHome ? getAllAllowedRoots(state) : [baseRoot]
-  const extraRoots: ResolvedRoot[] = (options?.extraReadRoots || [])
-    .filter((candidate) => typeof candidate === 'string' && candidate.trim().length > 0)
-    .map((candidate, index) => ({
-      id: `turn-attachment-${index}`,
-      name: 'Anexo da conversa (somente leitura)',
-      // Canonicalize so a staged copy behind a junction/symlink still matches
-      // the canonical target path resolved below.
-      path: resolveCanonicalPath(candidate),
-      isHome: false
-    }))
+  const extraRoots: ResolvedRoot[] = []
+  const extraCandidates = Array.isArray(options?.extraReadRoots) ? options.extraReadRoots : []
+  for (let index = 0; index < extraCandidates.length; index++) {
+    const candidate = extraCandidates[index]
+    if (typeof candidate !== 'string' || candidate.trim().length === 0) continue
+    try {
+      const canonicalCandidate = resolveCanonicalPath(candidate)
+      extraRoots.push({
+        id: `turn-attachment-${index}`,
+        name: 'Anexo da conversa (somente leitura)',
+        path: canonicalCandidate,
+        canonicalPath: canonicalCandidate,
+        isHome: false
+      })
+    } catch {
+      // An attachment root that cannot be canonicalized is not authorized.
+    }
+  }
 
-  const matchedRoot = [...baseRoots, ...extraRoots].find((root) =>
-    isInsideOrEqual(canonical, root.path)
-  )
+  let matchedRoot: ResolvedRoot | undefined
+  for (const root of [...baseRoots, ...extraRoots]) {
+    const canonicalRoot = canonicalizeRootOrNull(root)
+    if (!canonicalRoot) continue
+    if (isInsideOrEqual(canonical, canonicalRoot)) {
+      matchedRoot = root
+      break
+    }
+  }
 
   if (!matchedRoot) {
     const rootList = baseRoots.map((r) => `${r.name} (${r.path})`).join('\n - ')
@@ -246,5 +412,7 @@ module.exports = {
   resolveCommandRoot,
   isInsideOrEqual,
   resolveCanonicalPath,
-  validatePerimeter
+  validatePerimeter,
+  isReservedProjectName,
+  getCommandAllowedRoots
 }

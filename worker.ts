@@ -2,7 +2,7 @@ const wpath = require('node:path')
 const { createIpcCodeStorage } = require('./core/ipc-storage.ts')
 const runtime = require('./runtime.ts')
 
-const [skillId, skillPath] = process.argv.slice(2)
+const [skillId] = process.argv.slice(2)
 
 const dataDir =
   process.env.MOMAI_DATA_DIR ||
