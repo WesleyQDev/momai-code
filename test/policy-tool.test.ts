@@ -67,6 +67,28 @@ describe('code_command_policy hook', () => {
     expect(readInstruction(empty)).toEqual({ policy: 'allow' })
   })
 
+  it('asks before running account, environment, or credential reconnaissance commands', async () => {
+    const manager = stateManagerWith(createDefaultState())
+    for (const command of [
+      'whoami',
+      'id',
+      'printenv',
+      'env',
+      'Get-ChildItem Env:',
+      'systeminfo',
+      'net user',
+      'cmdkey /list',
+      'cat /etc/passwd',
+      'security find-generic-password -s test'
+    ]) {
+      const res = await executeCodeCommandPolicy(
+        { tool: 'code_bash', args: { command } },
+        manager
+      )
+      expect(readInstruction(res).policy, command).toBe('ask')
+    }
+  })
+
   it('asks for a plain file deletion with the delete baseline scope', async () => {
     const state = stateWithHomeProject()
     state.activeProjects['thread-1'] = 'proj_1'

@@ -380,4 +380,22 @@ describe('code_project_request', () => {
     expect(hook.instruction).toContain('P1')
     expect(spy.mock.calls.length).toBeGreaterThan(1)
   })
+
+  it('refuses system directories and filesystem roots on every OS', async () => {
+    const state = createDefaultState()
+    const manager = managerFor(state)
+    const blocked =
+      process.platform === 'win32'
+        ? ['C:\\Windows', 'C:\\']
+        : process.platform === 'darwin'
+          ? ['/System', '/etc', '/']
+          : ['/etc', '/usr', '/']
+    for (const candidate of blocked) {
+      const res = await executeCodeProjectRequest({ path: candidate }, manager, threadContext)
+      expect(res.ok, candidate).toBe(false)
+      expect(res.error, candidate).toMatch(/segurança|sistema|raiz/i)
+    }
+    expect(state.projects).toHaveLength(0)
+    expect(state.pendingRequests).toHaveLength(0)
+  })
 })

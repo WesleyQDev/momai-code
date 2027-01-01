@@ -101,10 +101,37 @@ export interface ShellInvocation {
   name: string
 }
 
+function isExecutableFile(candidate: string): boolean {
+  try {
+    return fs.statSync(candidate).isFile()
+  } catch {
+    return false
+  }
+}
+
+function resolvePosixShell(preference?: string): { executable: string; name: string } {
+  const candidates: string[] = []
+  if (preference === 'sh') candidates.push('/bin/sh')
+  else if (preference === 'bash') candidates.push('/bin/bash')
+
+  candidates.push('/bin/bash')
+  if (process.platform === 'darwin') candidates.push('/bin/zsh')
+  const envShell = String(process.env.SHELL || '').trim()
+  if (envShell && path.isAbsolute(envShell)) candidates.push(envShell)
+  candidates.push('/bin/sh')
+
+  for (const candidate of candidates) {
+    if (isExecutableFile(candidate)) {
+      return { executable: candidate, name: path.basename(candidate) }
+    }
+  }
+  return { executable: '/bin/sh', name: 'sh' }
+}
+
 /** Shell binary and argv used to run one command line. */
 function buildShellInvocation(
   command: string,
-  preference?: 'auto' | 'powershell' | 'cmd' | string
+  preference?: 'auto' | 'powershell' | 'cmd' | 'bash' | 'sh' | string
 ): ShellInvocation {
   if (process.platform === 'win32') {
     if (preference === 'cmd') {
@@ -125,7 +152,8 @@ function buildShellInvocation(
     }
   }
 
-  return { executable: '/bin/bash', args: ['-c', command], name: 'bash' }
+  const posix = resolvePosixShell(preference)
+  return { executable: posix.executable, args: ['-c', command], name: posix.name }
 }
 
 module.exports = {

@@ -27,6 +27,8 @@ function confirmErrorMessage(input: string, code: string, detail?: string): stri
       return `A pasta solicitada não existe mais: '${input}'.`
     case 'not-directory':
       return `O caminho solicitado não é mais um diretório: '${input}'.`
+    case 'system-directory':
+      return `Por segurança, '${input}' não pode ser autorizado como projeto (${detail || 'diretório do sistema'}).`
     default:
       return `Não foi possível validar a pasta solicitada '${input}': ${detail || 'caminho inválido'}.`
   }

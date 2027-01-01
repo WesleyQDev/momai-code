@@ -149,8 +149,26 @@ function parseProcStatLine(raw, pid) {
   return { pid, ppid, state, executable, startTicks }
 }
 
+let cachedLinuxClockTicks = null
+
+function resolveLinuxClockTicks() {
+  if (cachedLinuxClockTicks !== null) return cachedLinuxClockTicks
+  try {
+    const out = String(execFileSync('getconf', ['CLK_TCK'], { timeout: 2000 })).trim()
+    const parsed = Number(out)
+    if (Number.isFinite(parsed) && parsed > 0) {
+      cachedLinuxClockTicks = parsed
+      return parsed
+    }
+  } catch {
+    /* fallback below */
+  }
+  cachedLinuxClockTicks = 100
+  return 100
+}
+
 function readLinuxProcSnapshot(now = Date.now()) {
-  let clockTicks = 100
+  const clockTicks = resolveLinuxClockTicks()
   let bootTimeSec = 0
   try {
     const statRaw = fs.readFileSync('/proc/stat', 'utf-8')

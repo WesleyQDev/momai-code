@@ -1,4 +1,5 @@
 const fs = require('node:fs')
+const os = require('node:os')
 const path = require('node:path')
 const crypto = require('node:crypto')
 const cp = require('node:child_process')
@@ -73,6 +74,11 @@ function addProjectToState(
           ok: false,
           error: `O caminho informado não é um diretório: '${inspected.input}'.`
         }
+      case 'system-directory':
+        return {
+          ok: false,
+          error: `Por segurança, '${inspected.input}' não pode ser adicionado como projeto (${inspected.detail || 'diretório do sistema'}).`
+        }
       default:
         return {
           ok: false,
@@ -120,7 +126,7 @@ function addProjectToState(
     }
     name = explicit.name
   } else {
-    const fallbackBase = path.basename(inspected.normalized) || 'Projeto'
+    const fallbackBase = path.basename(inspected.canonical) || 'Projeto'
     name = nextUniqueProjectName(state.projects, fallbackBase)
   }
 
@@ -459,11 +465,122 @@ async function executeCodeSettings(
   }
 
   if (action === 'pick_project') {
-    const scriptPath = path.join(__dirname, '..', 'core', 'pick-folder.ps1')
     const rawTitle =
       typeof args.title === 'string'
         ? args.title.trim().replace(/[\r\n]+/g, ' ').slice(0, 120)
         : ''
+
+    const handleChosen = async (chosenRaw: string, finish: (value: any) => void) => {
+      const chosen = String(chosenRaw || '').trim()
+      if (!chosen) {
+        finish({ ok: true, canceled: true })
+        return
+      }
+
+      const addResult = addProjectToState(chosen, undefined, state)
+      if (!addResult.ok || !addResult.project) {
+        finish(addResult)
+        return
+      }
+
+      const threadId = args.threadId ? String(args.threadId) : ''
+      if (threadId) {
+        if (!state.activeProjects) state.activeProjects = {}
+        state.activeProjects[threadId] = addResult.project.id
+        state.lastChatProjectId = addResult.project.id
+      }
+
+      const saveError = await persistWithRollback(stateManager, state, snapshot)
+      if (saveError) {
+        finish({ ok: false, error: saveError })
+        return
+      }
+
+      if (threadId) {
+        await tryAttachProjectInstructions(
+          stateManager,
+          state,
+          { threadId, project: addResult.project, force: true },
+          context
+        )
+        finish({
+          ...addResult,
+          activeProject: addResult.project,
+          gitBranch: getGitBranch(addResult.project.path),
+          projects: state.projects
+        })
+        return
+      }
+      finish(addResult)
+    }
+
+    if (process.platform !== 'win32') {
+      const safeTitle = rawTitle.replace(/["\\]/g, '') || 'Select project folder'
+      const candidates: Array<{ executable: string; execArgs: string[] }> =
+        process.platform === 'darwin'
+          ? [
+              {
+                executable: 'osascript',
+                execArgs: [
+                  '-e',
+                  `POSIX path of (choose folder with prompt "${safeTitle}")`
+                ]
+              }
+            ]
+          : [
+              {
+                executable: 'zenity',
+                execArgs: ['--file-selection', '--directory', `--title=${safeTitle}`]
+              },
+              {
+                executable: 'kdialog',
+                execArgs: ['--getexistingdirectory', os.homedir(), '--title', safeTitle]
+              }
+            ]
+
+      return new Promise((resolve) => {
+        let settled = false
+        const finish = (value: any) => {
+          if (settled) return
+          settled = true
+          resolve(value)
+        }
+        const tryNext = (index: number) => {
+          if (index >= candidates.length) {
+            finish({ ok: false, error: 'Seleção de pasta cancelada ou indisponível.' })
+            return
+          }
+          const candidate = candidates[index]
+          try {
+            cp.execFile(
+              candidate.executable,
+              candidate.execArgs,
+              { timeout: 120000 },
+              async (error: any, stdout: string) => {
+                if (error) {
+                  if (error.code === 'ENOENT') {
+                    tryNext(index + 1)
+                    return
+                  }
+                  finish({ ok: true, canceled: true })
+                  return
+                }
+                try {
+                  await handleChosen(stdout, finish)
+                } catch (err) {
+                  finish({ ok: false, error: errorMessage(err) })
+                }
+              }
+            )
+          } catch {
+            tryNext(index + 1)
+          }
+        }
+        tryNext(0)
+      })
+    }
+
+    const scriptPath = path.join(__dirname, '..', 'core', 'pick-folder.ps1')
     const execArgs = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-STA', '-File', scriptPath]
     if (rawTitle) execArgs.push('-Title', rawTitle)
 
@@ -493,47 +610,7 @@ async function executeCodeSettings(
                 finish({ ok: false, error: 'Seleção de pasta cancelada ou indisponível.' })
                 return
               }
-              const chosen = String(stdout || '').trim()
-              if (!chosen) {
-                finish({ ok: true, canceled: true })
-                return
-              }
-
-              const addResult = addProjectToState(chosen, undefined, state)
-              if (!addResult.ok || !addResult.project) {
-                finish(addResult)
-                return
-              }
-
-              const threadId = args.threadId ? String(args.threadId) : ''
-              if (threadId) {
-                if (!state.activeProjects) state.activeProjects = {}
-                state.activeProjects[threadId] = addResult.project.id
-                state.lastChatProjectId = addResult.project.id
-              }
-
-              const saveError = await persistWithRollback(stateManager, state, snapshot)
-              if (saveError) {
-                finish({ ok: false, error: saveError })
-                return
-              }
-
-              if (threadId) {
-                await tryAttachProjectInstructions(
-                  stateManager,
-                  state,
-                  { threadId, project: addResult.project, force: true },
-                  context
-                )
-                finish({
-                  ...addResult,
-                  activeProject: addResult.project,
-                  gitBranch: getGitBranch(addResult.project.path),
-                  projects: state.projects
-                })
-                return
-              }
-              finish(addResult)
+              await handleChosen(stdout, finish)
             } catch (err) {
               finish({ ok: false, error: errorMessage(err) })
             }
@@ -739,10 +816,10 @@ async function executeCodeSettings(
     let nextTimeout = state.settings.defaultTimeoutMs
 
     if (args.shell !== undefined) {
-      if (!['auto', 'powershell', 'cmd'].includes(args.shell)) {
+      if (!['auto', 'powershell', 'cmd', 'bash', 'sh'].includes(args.shell)) {
         return {
           ok: false,
-          error: `Shell inválido: '${String(args.shell)}'. Use auto, powershell ou cmd.`
+          error: `Shell inválido: '${String(args.shell)}'. Use auto, powershell, cmd, bash ou sh.`
         }
       }
       nextShell = args.shell

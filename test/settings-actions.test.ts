@@ -273,12 +273,28 @@ describe('settings route actions', () => {
     expect(clampedLow.ok).toBe(true)
     expect(state.settings.defaultTimeoutMs).toBe(1000)
 
-    const invalidShell = await executeCodeSettings(
+    const bashShell = await executeCodeSettings(
       { action: 'update_settings', shell: 'bash' },
       manager
     )
+    expect(bashShell.ok).toBe(true)
+    expect(state.settings.shell).toBe('bash')
+
+    const shShell = await executeCodeSettings(
+      { action: 'update_settings', shell: 'sh' },
+      manager
+    )
+    expect(shShell.ok).toBe(true)
+    expect(state.settings.shell).toBe('sh')
+
+    const invalidShell = await executeCodeSettings(
+      { action: 'update_settings', shell: 'invalid-shell' },
+      manager
+    )
     expect(invalidShell.ok).toBe(false)
-    expect(state.settings.shell).toBe('auto')
+    expect(state.settings.shell).toBe('sh')
+
+    await executeCodeSettings({ action: 'update_settings', shell: 'auto' }, manager)
 
     const invalidTimeout = await executeCodeSettings(
       { action: 'update_settings', defaultTimeoutMs: 'soon' },
@@ -293,6 +309,23 @@ describe('settings route actions', () => {
     )
     expect(withStrict.ok).toBe(true)
     expect((state.settings as any).strictMode).toBe(initialStrict)
+  })
+
+  it('rejects system directories and filesystem roots in add_project', async () => {
+    const state = createDefaultState()
+    const manager = managerFor(state)
+    const blockedPaths =
+      process.platform === 'win32'
+        ? ['C:\\Windows', 'C:\\']
+        : process.platform === 'darwin'
+          ? ['/System', '/etc', '/']
+          : ['/etc', '/usr', '/']
+    for (const blocked of blockedPaths) {
+      const res = await executeCodeSettings({ action: 'add_project', path: blocked }, manager)
+      expect(res.ok, blocked).toBe(false)
+      expect(res.error, blocked).toMatch(/segurança|sistema|raiz/i)
+    }
+    expect(state.projects).toHaveLength(0)
   })
 
   it('rolls back state and answers ok:false when save throws', async () => {

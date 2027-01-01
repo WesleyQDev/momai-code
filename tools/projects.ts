@@ -1,4 +1,5 @@
 const fs = require('node:fs')
+const os = require('node:os')
 const path = require('node:path')
 const crypto = require('node:crypto')
 import type {
@@ -20,7 +21,7 @@ const RESERVED_PROJECT_NAMES = new Set(['home', 'sem projeto', 'sem projeto (hom
 
 interface InspectProjectDirectoryResult {
   ok: boolean
-  code?: 'empty' | 'relative' | 'missing' | 'not-directory' | 'invalid'
+  code?: 'empty' | 'relative' | 'missing' | 'not-directory' | 'invalid' | 'system-directory'
   input?: string
   normalized?: string
   canonical?: string
@@ -89,7 +90,97 @@ async function persistState(stateManager: CodeStateManager, state: any): Promise
 
 function pathKey(value: string): string {
   const normalized = normalizePath(value)
-  return process.platform === 'win32' ? normalized.toLowerCase() : normalized
+  return process.platform === 'win32' || process.platform === 'darwin'
+    ? normalized.toLowerCase()
+    : normalized
+}
+
+function isSameOrInsideKey(candidate: string, parent: string): boolean {
+  const normCandidate = pathKey(candidate)
+  const normParent = pathKey(parent)
+  if (normCandidate === normParent) return true
+  const sep = path.sep
+  const prefix = normParent.endsWith(sep) ? normParent : `${normParent}${sep}`
+  return normCandidate.startsWith(prefix)
+}
+
+function getBlockedSystemRoots(): string[] {
+  if (process.platform === 'win32') {
+    const systemRoot = process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows'
+    const driveRoot = path.parse(systemRoot).root || 'C:\\'
+    return [
+      systemRoot,
+      process.env.ProgramFiles || path.join(driveRoot, 'Program Files'),
+      process.env['ProgramFiles(x86)'] || path.join(driveRoot, 'Program Files (x86)'),
+      process.env.ProgramData || path.join(driveRoot, 'ProgramData'),
+      path.join(driveRoot, 'System Volume Information'),
+      path.join(driveRoot, '$Recycle.Bin'),
+      path.join(driveRoot, 'Recovery')
+    ].filter(Boolean)
+  }
+
+  if (process.platform === 'darwin') {
+    return [
+      '/System',
+      '/Library',
+      '/Applications',
+      '/Network',
+      '/etc',
+      '/private/etc',
+      '/var',
+      '/private/var',
+      '/usr',
+      '/bin',
+      '/sbin',
+      '/dev'
+    ]
+  }
+
+  return [
+    '/etc',
+    '/proc',
+    '/sys',
+    '/dev',
+    '/bin',
+    '/sbin',
+    '/usr',
+    '/var',
+    '/boot',
+    '/lib',
+    '/lib64',
+    '/root',
+    '/run',
+    '/lost+found'
+  ]
+}
+
+/**
+ * Blocks filesystem roots, UNC share roots, and OS system directories across
+ * Windows, macOS, and Linux (resolving symlinks so /etc -> /private/etc is caught).
+ */
+function isBlockedSystemProjectPath(targetPath: string): { blocked: boolean; reason?: string } {
+  const normalized = pathKey(targetPath)
+  const parsedRoot = path.parse(targetPath).root
+  if (parsedRoot && normalized === pathKey(parsedRoot)) {
+    return { blocked: true, reason: 'raiz do sistema de arquivos não pode ser adicionada como projeto' }
+  }
+  if (process.platform === 'win32' && /^[\\/]{2}[^\\/]+[\\/][^\\/]+[\\/]?$/.test(targetPath)) {
+    return { blocked: true, reason: 'raiz de compartilhamento de rede não pode ser adicionada como projeto' }
+  }
+
+  const tmpDir = os.tmpdir()
+  if (tmpDir && isSameOrInsideKey(targetPath, canonicalizeExistingPath(tmpDir))) {
+    return { blocked: false }
+  }
+
+  for (const blocked of getBlockedSystemRoots()) {
+    const blockedCanonical = canonicalizeExistingPath(blocked)
+    if (isSameOrInsideKey(targetPath, blockedCanonical)) {
+      return { blocked: true, reason: 'diretório do sistema operacional não pode ser adicionado como projeto' }
+    }
+  }
+
+  return { blocked: false }
 }
 
 function canonicalizeExistingPath(value: string): string {
@@ -132,6 +223,10 @@ function inspectProjectDirectory(rawPath: unknown): InspectProjectDirectoryResul
   }
   if (!path.isAbsolute(canonical)) {
     return { ok: false, code: 'invalid', input, detail: 'caminho canônico inválido' }
+  }
+  const blocked = isBlockedSystemProjectPath(canonical)
+  if (blocked.blocked) {
+    return { ok: false, code: 'system-directory', input, detail: blocked.reason }
   }
   return { ok: true, input, normalized, canonical }
 }
@@ -413,8 +508,11 @@ function isPendingExpired(request: any, now: number): boolean {
 }
 
 function buildProjectRequestResponse(request: PendingProjectRequest): Record<string, any> {
-  const isWideDrive = /^[a-zA-Z]:\\?$/.test(request.path) || request.path === '/'
-  const isSystemDir = /windows|program files|system32/i.test(request.path)
+  const parsedRoot = path.parse(request.path).root
+  const isWideDrive =
+    Boolean(parsedRoot && pathKey(request.path) === pathKey(parsedRoot)) ||
+    request.path === '/'
+  const isSystemDir = isBlockedSystemProjectPath(request.path).blocked
 
   const warningNote = isWideDrive || isSystemDir
     ? ' (Atenção: este diretório abrange arquivos amplos do sistema)'
@@ -489,6 +587,10 @@ async function executeCodeProjectRequest(
       case 'not-directory':
         return toolFailure(
           `O caminho especificado não é um diretório: '${input}'.`
+        )
+      case 'system-directory':
+        return toolFailure(
+          `Por segurança, '${input}' não pode ser adicionado como projeto (${inspected.detail || 'diretório do sistema'}). Escolha uma subpasta de trabalho.`
         )
       default:
         return toolFailure(

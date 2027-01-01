@@ -73,7 +73,7 @@ export interface TerminalRule {
   source?: string
 }
 
-export type ShellKind = 'auto' | 'powershell' | 'cmd'
+export type ShellKind = 'auto' | 'powershell' | 'cmd' | 'bash' | 'sh'
 
 export interface CodeSettings {
   shell: ShellKind

@@ -248,4 +248,22 @@ describe('project confirmation route', () => {
     expect(state.pendingRequests).toHaveLength(1)
     expect(state.pendingRequests[0].id).toBe('req_cancel_fail')
   })
+
+  it('refuses to confirm a pending request pointing at a system directory', async () => {
+    const state = createDefaultState()
+    const blocked =
+      process.platform === 'win32'
+        ? 'C:\\Windows'
+        : process.platform === 'darwin'
+          ? '/System'
+          : '/etc'
+    state.pendingRequests = [pendingRecord('req_sys', 'Sys', blocked)]
+    const manager = managerFor(state)
+
+    const res = await executeCodeProjectConfirm({ requestId: 'req_sys' }, manager)
+    expect(res.ok).toBe(false)
+    expect(res.error).toMatch(/segurança|sistema|raiz/i)
+    expect(state.projects).toHaveLength(0)
+    expect(state.pendingRequests).toHaveLength(0)
+  })
 })

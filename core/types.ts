@@ -44,7 +44,7 @@ export interface SingleUseGrant {
 }
 
 export interface MomAiCodeSettings {
-  shell: 'auto' | 'powershell' | 'cmd'
+  shell: 'auto' | 'powershell' | 'cmd' | 'bash' | 'sh'
   defaultTimeoutMs: number
 }
 

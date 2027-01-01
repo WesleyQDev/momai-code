@@ -71,15 +71,19 @@ describe.runIf(process.platform === 'win32')('Windows shell resolution', () => {
 })
 
 describe.runIf(process.platform !== 'win32')('POSIX shell invocation', () => {
-  it('uses /bin/bash -c for any preference', () => {
+  it('resolves an existing POSIX shell executable for any preference', () => {
     const { buildShellInvocation } = freshShellModule()
-    for (const preference of ['auto', 'powershell', 'cmd', undefined]) {
+    for (const preference of ['auto', 'powershell', 'cmd', 'bash', 'sh', undefined]) {
       const invocation = buildShellInvocation('echo hi', preference)
-      expect(invocation).toEqual({
-        executable: '/bin/bash',
-        args: ['-c', 'echo hi'],
-        name: 'bash'
-      })
+      expect(path.isAbsolute(invocation.executable)).toBe(true)
+      expect(fs.statSync(invocation.executable).isFile()).toBe(true)
+      expect(invocation.args).toEqual(['-c', 'echo hi'])
+      expect(['bash', 'zsh', 'sh', path.basename(invocation.executable)]).toContain(invocation.name)
+    }
+    const shInvocation = buildShellInvocation('echo hi', 'sh')
+    if (fs.existsSync('/bin/sh')) {
+      expect(shInvocation.executable).toBe('/bin/sh')
+      expect(shInvocation.name).toBe('sh')
     }
   })
 })
